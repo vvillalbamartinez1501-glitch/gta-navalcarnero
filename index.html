@@ -27,9 +27,19 @@
       <div id="hud" class="hud hidden">
         <!-- Cabecera discreta izquierda -->
         <div class="hud-top-left">
-          <div class="location-pill">
-            <span class="location-dot"></span>
-            <span id="location-label">Plaza de Segovia, Navalcarnero</span>
+          <div class="hud-top-left-row">
+            <div class="location-pill">
+              <span class="location-dot"></span>
+              <span id="location-label">Plaza de Segovia, Navalcarnero</span>
+            </div>
+            <button id="open-search-btn" class="hud-icon-pill" title="Buscar calle o lugar [/ o B]" aria-label="Buscar calle o lugar">
+              🔍 <span>Buscar</span>
+            </button>
+          </div>
+          <div id="waypoint-pill" class="waypoint-pill hidden">
+            <span class="waypoint-dot"></span>
+            <span id="waypoint-label">Destino · 0 m</span>
+            <button id="clear-waypoint-btn" class="waypoint-clear-btn" title="Quitar destino" aria-label="Quitar destino">✕</button>
           </div>
         </div>
 
@@ -54,20 +64,29 @@
               <button id="toggle-controls-btn" class="icon-btn" title="Ocultar/Mostrar controles">−</button>
             </div>
             <div class="controls-body" id="controls-body">
-              <div class="control-row"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Flechas <span>Conducir</span></div>
-              <div class="control-row"><kbd>Espacio</kbd> <span>Freno de mano / Derrape</span></div>
-              <div class="control-row"><kbd>R</kbd> <span>Reaparecer en Plaza de Segovia</span></div>
-              <div class="control-row"><kbd>Rueda</kbd> / Arrastrar <span>Zoom y cámara</span></div>
+              <div class="control-row"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Flechas <span>Conducir / Caminar</span></div>
+              <div class="control-row"><kbd>E</kbd> / <kbd>F</kbd> <span>Subir / Bajar del coche</span></div>
+              <div class="control-row"><kbd>Shift</kbd> <span>Correr (a pie)</span></div>
+              <div class="control-row"><kbd>Espacio</kbd> <span>Freno / Saltar</span></div>
+              <div class="control-row"><kbd>M</kbd> <span>Mapa completo</span></div>
+              <div class="control-row"><kbd>/</kbd> o <kbd>B</kbd> <span>Buscar lugar</span></div>
+              <div class="control-row"><kbd>R</kbd> <span>Reaparecer en Plaza</span></div>
               <div class="control-row"><kbd>T</kbd> <span>Cambiar hora del día</span></div>
             </div>
           </div>
         </div>
 
-        <!-- Minimapa circular inferior izquierda -->
-        <div class="minimap-container">
+        <!-- Botón flotante para subir/bajar del coche (escritorio y móvil) -->
+        <button id="vehicle-action-btn" class="vehicle-action-btn" type="button">
+          Bajar del coche <kbd>E</kbd>
+        </button>
+
+        <!-- Minimapa circular inferior izquierda (clic para mapa completo) -->
+        <div class="minimap-container" id="minimap-container" title="Abrir mapa completo [M]" role="button" tabindex="0" aria-label="Abrir mapa completo">
           <canvas id="minimap-canvas" width="220" height="220"></canvas>
           <div class="minimap-north" id="minimap-north">N</div>
           <div class="minimap-ring"></div>
+          <div class="minimap-hint">M</div>
         </div>
 
         <!-- Velocímetro inferior derecha -->

@@ -2,6 +2,7 @@
  * Minimapa circular estilo GTA dibujado en <canvas>.
  * Pre-renderiza la cartografía real de Navalcarnero en un canvas fuera de pantalla
  * para mantener 60 FPS constantes mientras rota dinámicamente con el rumbo del jugador.
+ * Soporta marcador del coche aparcado (en modo a pie) y línea guía hacia el destino (Waypoint).
  */
 export function createMinimap(canvas, northEl, mapData, landmarks = []) {
   const ctx = canvas.getContext('2d');
@@ -103,7 +104,9 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
   // Zoom del minimapa: cuántos píxeles del minimapa por metro del mundo
   const zoomFactor = 1.65;
 
-  function update(state) {
+  function update(state, extras = {}) {
+    const { waypoint = null, carState = null, isOnFoot = false } = extras;
+
     ctx.clearRect(0, 0, size, size);
 
     ctx.save();
@@ -116,7 +119,7 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
     ctx.fillStyle = '#141820';
     ctx.fillRect(0, 0, size, size);
 
-    // Rotar el mapa según el rumbo del coche (heading=0 mira al Norte/-Z)
+    // Rotar el mapa según el rumbo del jugador (heading=0 mira al Norte/-Z)
     ctx.translate(half, half);
     ctx.rotate(state.heading);
     ctx.scale(zoomFactor, zoomFactor);
@@ -125,7 +128,82 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
     const py = toOffY(state.z);
     ctx.drawImage(offCanvas, -px, -py);
 
+    // Línea guía hacia el destino (Waypoint) dentro del minimapa
+    if (waypoint) {
+      const wx = toOffX(waypoint.x) - px;
+      const wy = toOffY(waypoint.z) - py;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(wx, wy);
+      ctx.strokeStyle = 'rgba(232, 121, 249, 0.35)';
+      ctx.lineWidth = 4.2 / zoomFactor;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.setLineDash([6 / zoomFactor, 4 / zoomFactor]);
+      ctx.moveTo(0, 0);
+      ctx.lineTo(wx, wy);
+      ctx.strokeStyle = '#e879f9';
+      ctx.lineWidth = 2.0 / zoomFactor;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Punto de destino si cae dentro del minimapa
+      ctx.beginPath();
+      ctx.arc(wx, wy, 5.2 / zoomFactor, 0, Math.PI * 2);
+      ctx.fillStyle = '#e879f9';
+      ctx.fill();
+      ctx.lineWidth = 1.6 / zoomFactor;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Icono del coche aparcado cuando el jugador va a pie
+    if (isOnFoot && carState) {
+      const cx = toOffX(carState.x) - px;
+      const cy = toOffY(carState.z) - py;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(-carState.heading);
+      ctx.fillStyle = '#38bdf8';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.2 / zoomFactor;
+      const cw = 6 / zoomFactor;
+      const ch = 10 / zoomFactor;
+      ctx.fillRect(-cw / 2, -ch / 2, cw, ch);
+      ctx.strokeRect(-cw / 2, -ch / 2, cw, ch);
+      ctx.restore();
+    }
+
     ctx.restore();
+
+    // Indicador en el borde del minimapa si el destino queda fuera del radio visible
+    if (waypoint) {
+      const dx = (waypoint.x - state.x) * scale * zoomFactor;
+      const dz = (waypoint.z - state.z) * scale * zoomFactor;
+      const cosH = Math.cos(state.heading);
+      const sinH = Math.sin(state.heading);
+      const rx = dx * cosH - dz * sinH;
+      const ry = dx * sinH + dz * cosH;
+      const distPx = Math.hypot(rx, ry);
+      const rimR = half - 10;
+      if (distPx > rimR) {
+        const bx = half + (rx / distPx) * rimR;
+        const by = half + (ry / distPx) * rimR;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#e879f9';
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     // Flecha del jugador fija en el centro apuntando arriba
     ctx.save();

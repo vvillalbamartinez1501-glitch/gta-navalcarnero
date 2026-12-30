@@ -1,8 +1,16 @@
 /**
  * Gestión del HUD: pantalla de carga, velocímetro, selector de hora del día,
- * panel de controles, nombre de calle actual y controles táctiles para móvil.
+ * panel de controles, nombre de calle actual, botón entrar/salir del coche,
+ * indicador GPS de destino y controles táctiles para móvil.
  */
-export function createHUD({ onTimeChange, onRespawn }) {
+export function createHUD({
+  onTimeChange,
+  onRespawn,
+  onToggleVehicle,
+  onToggleMap,
+  onToggleSearch,
+  onClearWaypoint,
+}) {
   const loadingScreen = document.getElementById('loading-screen');
   const loadingStatus = document.getElementById('loading-status');
   const loadingBarFill = document.getElementById('loading-bar-fill');
@@ -13,14 +21,26 @@ export function createHUD({ onTimeChange, onRespawn }) {
   const speedBarFill = document.getElementById('speed-bar-fill');
   const gearIndicator = document.getElementById('gear-indicator');
   const driftIndicator = document.getElementById('drift-indicator');
+  const speedometerCard = document.querySelector('.speedometer-card');
   const locationLabel = document.getElementById('location-label');
   const landmarkToast = document.getElementById('landmark-toast');
+  const landmarkToastTag = document.querySelector('.landmark-toast-tag');
   const landmarkToastTitle = document.getElementById('landmark-toast-title');
   const landmarkToastSub = document.getElementById('landmark-toast-sub');
 
   const timeButtons = Array.from(document.querySelectorAll('.time-btn'));
   const toggleControlsBtn = document.getElementById('toggle-controls-btn');
   const controlsBody = document.getElementById('controls-body');
+
+  const openSearchBtn = document.getElementById('open-search-btn');
+  const minimapContainer = document.getElementById('minimap-container');
+  const vehicleActionBtn = document.getElementById('vehicle-action-btn');
+  const waypointPill = document.getElementById('waypoint-pill');
+  const waypointLabel = document.getElementById('waypoint-label');
+  const clearWaypointBtn = document.getElementById('clear-waypoint-btn');
+  const touchHandbrakeBtn = document.querySelector('.touch-handbrake');
+
+  let controlsLocked = false;
 
   // Selector de hora del día
   for (const btn of timeButtons) {
@@ -43,6 +63,18 @@ export function createHUD({ onTimeChange, onRespawn }) {
     toggleControlsBtn.textContent = collapsed ? '+' : '−';
   });
 
+  // Botones de búsqueda, mapa, vehículo y destino
+  openSearchBtn?.addEventListener('click', () => onToggleSearch?.());
+  minimapContainer?.addEventListener('click', () => onToggleMap?.());
+  minimapContainer?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onToggleMap?.();
+    }
+  });
+  vehicleActionBtn?.addEventListener('click', () => onToggleVehicle?.());
+  clearWaypointBtn?.addEventListener('click', () => onClearWaypoint?.());
+
   // Estado de entrada (teclado + táctil combinados)
   const keyboard = {
     forward: false,
@@ -50,6 +82,7 @@ export function createHUD({ onTimeChange, onRespawn }) {
     left: false,
     right: false,
     handbrake: false,
+    sprint: false,
   };
 
   const touch = {
@@ -58,10 +91,53 @@ export function createHUD({ onTimeChange, onRespawn }) {
     left: false,
     right: false,
     handbrake: false,
+    sprint: false,
   };
+
+  function clearInputs() {
+    keyboard.forward =
+      keyboard.backward =
+      keyboard.left =
+      keyboard.right =
+      keyboard.handbrake =
+      keyboard.sprint =
+        false;
+  }
+
+  function setControlsLocked(locked) {
+    controlsLocked = Boolean(locked);
+    if (controlsLocked) clearInputs();
+  }
+
+  function isTypingTarget(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+  }
 
   function handleKey(e, down) {
     const code = e.code;
+    const typing = isTypingTarget(document.activeElement);
+
+    // Atajos de paneles que funcionan incluso cuando un modal está abierto
+    if (down && !e.repeat) {
+      if (code === 'KeyM' && !typing) {
+        e.preventDefault();
+        onToggleMap?.();
+        return;
+      }
+      if ((code === 'Slash' || e.key === '/' || code === 'KeyB') && !typing) {
+        e.preventDefault();
+        onToggleSearch?.();
+        return;
+      }
+    }
+
+    if (typing || controlsLocked) {
+      if (!down) clearInputs();
+      return;
+    }
+
     if (code === 'KeyW' || code === 'ArrowUp') {
       keyboard.forward = down;
       if (down) e.preventDefault();
@@ -77,6 +153,10 @@ export function createHUD({ onTimeChange, onRespawn }) {
     } else if (code === 'Space') {
       keyboard.handbrake = down;
       e.preventDefault();
+    } else if (code === 'ShiftLeft' || code === 'ShiftRight') {
+      keyboard.sprint = down;
+    } else if ((code === 'KeyE' || code === 'KeyF') && down && !e.repeat) {
+      onToggleVehicle?.();
     } else if (code === 'KeyR' && down && !e.repeat) {
       onRespawn?.();
     } else if (code === 'KeyT' && down && !e.repeat) {
@@ -90,9 +170,7 @@ export function createHUD({ onTimeChange, onRespawn }) {
 
   window.addEventListener('keydown', (e) => handleKey(e, true));
   window.addEventListener('keyup', (e) => handleKey(e, false));
-  window.addEventListener('blur', () => {
-    keyboard.forward = keyboard.backward = keyboard.left = keyboard.right = keyboard.handbrake = false;
-  });
+  window.addEventListener('blur', clearInputs);
 
   // Controles táctiles
   const touchButtons = document.querySelectorAll('[data-action]');
@@ -130,12 +208,23 @@ export function createHUD({ onTimeChange, onRespawn }) {
   }
 
   function getInput() {
+    if (controlsLocked) {
+      return {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+        handbrake: false,
+        sprint: false,
+      };
+    }
     return {
       forward: keyboard.forward || touch.forward,
       backward: keyboard.backward || touch.backward,
       left: keyboard.left || touch.left,
       right: keyboard.right || touch.right,
       handbrake: keyboard.handbrake || touch.handbrake,
+      sprint: keyboard.sprint || touch.sprint,
     };
   }
 
@@ -169,27 +258,77 @@ export function createHUD({ onTimeChange, onRespawn }) {
     }
   }
 
-  function showLandmarkToast(lm) {
+  function showToast(tag, title, subtitle = '') {
     if (!landmarkToast) return;
-    if (landmarkToastTitle) landmarkToastTitle.textContent = lm.name;
-    if (landmarkToastSub) landmarkToastSub.textContent = lm.subtitle || 'Navalcarnero · Madrid';
+    if (landmarkToastTag) landmarkToastTag.textContent = tag;
+    if (landmarkToastTitle) landmarkToastTitle.textContent = title;
+    if (landmarkToastSub) landmarkToastSub.textContent = subtitle;
     landmarkToast.classList.add('visible');
     if (toastTimeout) clearTimeout(toastTimeout);
     toastTimeout = setTimeout(() => {
       landmarkToast.classList.remove('visible');
-    }, 3600);
+    }, 3400);
+  }
+
+  function showLandmarkToast(lm) {
+    showToast('MONUMENTO', lm.name, lm.subtitle || 'Navalcarnero · Madrid');
   }
 
   let streetCheckTimer = 0;
 
-  function update(state, dt) {
-    if (speedValue) speedValue.textContent = String(state.speedKmh);
+  function update(state, dt, extras = {}) {
+    const { isOnFoot = false, nearCar = false, waypoint = null } = extras;
+
+    // Velocímetro / estado a pie
+    if (speedValue) speedValue.textContent = String(state.speedKmh || 0);
     if (speedBarFill) {
-      const pct = Math.min(100, (state.speedKmh / 130) * 100);
+      const maxRef = isOnFoot ? 32 : 130;
+      const pct = Math.min(100, ((state.speedKmh || 0) / maxRef) * 100);
       speedBarFill.style.width = `${pct}%`;
     }
-    if (gearIndicator) gearIndicator.textContent = state.gear;
-    if (driftIndicator) driftIndicator.classList.toggle('active', state.drifting);
+    speedometerCard?.classList.toggle('on-foot', isOnFoot);
+
+    if (gearIndicator) {
+      gearIndicator.textContent = isOnFoot ? '🚶' : state.gear || 'N';
+    }
+    if (driftIndicator) {
+      if (isOnFoot) {
+        driftIndicator.textContent = state.running ? 'CORRIENDO' : 'A PIE';
+        driftIndicator.classList.toggle('active', true);
+      } else {
+        driftIndicator.textContent = 'DERRAPE';
+        driftIndicator.classList.toggle('active', Boolean(state.drifting));
+      }
+    }
+
+    // Etiqueta del botón táctil Espacio (DRIFT en coche / SALTAR a pie)
+    if (touchHandbrakeBtn) {
+      touchHandbrakeBtn.textContent = isOnFoot ? 'SALTAR' : 'DRIFT';
+    }
+
+    // Botón flotante para subir/bajar del coche
+    if (vehicleActionBtn) {
+      if (!isOnFoot) {
+        vehicleActionBtn.classList.remove('hidden');
+        vehicleActionBtn.innerHTML = 'Bajar del coche <kbd>E</kbd>';
+      } else if (nearCar) {
+        vehicleActionBtn.classList.remove('hidden');
+        vehicleActionBtn.innerHTML = 'Subir al coche <kbd>E</kbd>';
+      } else {
+        vehicleActionBtn.classList.add('hidden');
+      }
+    }
+
+    // Indicador GPS de destino (Waypoint)
+    if (waypointPill && waypointLabel) {
+      if (waypoint) {
+        const dist = Math.round(Math.hypot(waypoint.x - state.x, waypoint.z - state.z));
+        waypointLabel.textContent = `${waypoint.name || 'Destino'} · ${dist} m`;
+        waypointPill.classList.remove('hidden');
+      } else {
+        waypointPill.classList.add('hidden');
+      }
+    }
 
     streetCheckTimer += dt;
     if (streetCheckTimer > 0.35 && locationLabel) {
@@ -233,10 +372,12 @@ export function createHUD({ onTimeChange, onRespawn }) {
 
   return {
     getInput,
+    setControlsLocked,
     setLoadingProgress,
     hideLoading,
     setActiveTimeButton,
     setMapData,
+    showToast,
     update,
   };
 }
