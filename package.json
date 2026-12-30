@@ -1,0 +1,20 @@
+{
+  "name": "gta-navalcarnero",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Juego web 3D estilo GTA ambientado en el mapa real de Navalcarnero (Madrid, España) con Three.js y OpenStreetMap",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "fetch-map": "node scripts/fetch-map.mjs",
+    "enrich-heights": "node scripts/enrich-heights.mjs"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "vite": "^6.1.0"
+  }
+}
