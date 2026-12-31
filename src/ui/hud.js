@@ -11,6 +11,7 @@ export function createHUD({
   onToggleSearch,
   onClearWaypoint,
   onInteract,
+  onDialogueChange,
 }) {
   const loadingScreen = document.getElementById('loading-screen');
   const loadingStatus = document.getElementById('loading-status');
@@ -129,6 +130,7 @@ export function createHUD({
     dialogueState = { speaker, role, lines: safeLines, index: 0 };
     clearInputs();
     renderDialogue();
+    onDialogueChange?.(true);
   }
 
   function advanceDialogue() {
@@ -146,6 +148,7 @@ export function createHUD({
     dialogueState = null;
     dialogueBox?.classList.add('hidden');
     setInteractionPrompt(currentPrompt);
+    onDialogueChange?.(false);
   }
 
   function isDialogueOpen() {

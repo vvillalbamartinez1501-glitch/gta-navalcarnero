@@ -1,13 +1,37 @@
 import * as THREE from 'three';
 
+const BLOCKING_OVERLAY_SELECTORS = [
+  '#map-modal',
+  '#search-panel',
+  '#search-panel-overlay',
+  '#dialogue-box',
+];
+
 /**
  * Cámara dinámica en tercera persona tipo GTA:
  * - Modo 'car': sigue suavemente al coche con ligero retardo y ajuste de FOV según velocidad.
  * - Modo 'foot': cámara más cercana y suave a la altura del hombro con órbita libre;
  *   el personaje camina en relación a la orientación de esta cámara.
- * - Permite zoom con la rueda del ratón y rotar la vista arrastrando con el ratón/dedo.
+ * - Escritorio: clic sobre el canvas activa Pointer Lock para giro 360° continuo con el ratón
+ *   (con fallback automático a delta de mousemove sobre el canvas si Pointer Lock falla).
+ * - Móvil/táctil: órbita con el dedo mediante touchstart/touchmove/touchend.
+ * - Zoom con la rueda del ratón respetando límites por modo.
  */
-export function createFollowCamera(camera, domElement) {
+export function createFollowCamera(camera, domElement, options = {}) {
+  const {
+    sensitivity = 0.0026,
+    carSensitivityX = sensitivity * 0.92,
+    carSensitivityY = sensitivity * 0.75,
+    footSensitivityX = sensitivity,
+    footSensitivityY = sensitivity * 0.75,
+    touchCarSensitivityX = 0.0055,
+    touchCarSensitivityY = 0.004,
+    touchFootSensitivityX = 0.006,
+    touchFootSensitivityY = 0.004,
+    maxMouseDelta = 160,
+    isUiBlocked = null,
+  } = options;
+
   let mode = 'car';
 
   // Parámetros modo coche
@@ -15,6 +39,8 @@ export function createFollowCamera(camera, domElement) {
   const minDistance = 6.5;
   const maxDistance = 24;
   let pitch = 0.34;
+  const minPitch = 0.14;
+  const maxPitch = 1.05;
   let orbitYawOffset = 0;
 
   // Parámetros modo a pie
@@ -22,65 +48,316 @@ export function createFollowCamera(camera, domElement) {
   const minFootDistance = 2.8;
   const maxFootDistance = 9.5;
   let footPitch = 0.28;
+  const minFootPitch = 0.08;
+  const maxFootPitch = 0.95;
   let footYaw = 0;
 
-  let isDragging = false;
+  // Sensibilidad configurable en caliente
+  let sensScale = 1;
+
+  // Estado Pointer Lock y fallback de ratón en escritorio
+  let isPointerLocked = false;
+  let pointerLockPending = false;
+  let fallbackMouseLook = false;
+  let hasLastMouse = false;
   let lastMouseX = 0;
   let lastMouseY = 0;
+  let ignoreNextMouseMove = false;
+  let uiBlockedFlag = false;
+
+  // Estado táctil independiente para móvil
+  let isTouchDragging = false;
+  let activeTouchId = null;
+  let lastTouchX = 0;
+  let lastTouchY = 0;
+  let lastTouchEndTime = 0;
+
   let idleOrbitTimer = 0;
+  let disposed = false;
 
   const currentPos = new THREE.Vector3(0, 8, 15);
   const currentLookAt = new THREE.Vector3(0, 1.5, 0);
   const desiredPos = new THREE.Vector3();
   const desiredLookAt = new THREE.Vector3();
 
-  // Zoom con la rueda del ratón
-  domElement.addEventListener(
-    'wheel',
-    (e) => {
-      e.preventDefault();
-      if (mode === 'foot') {
-        footDistance = THREE.MathUtils.clamp(
-          footDistance + e.deltaY * 0.005,
-          minFootDistance,
-          maxFootDistance
-        );
-      } else {
-        distance = THREE.MathUtils.clamp(distance + e.deltaY * 0.01, minDistance, maxDistance);
+  function isOverlayOpen() {
+    if (uiBlockedFlag) return true;
+    if (typeof isUiBlocked === 'function' && isUiBlocked()) return true;
+    for (const selector of BLOCKING_OVERLAY_SELECTORS) {
+      const el = document.querySelector(selector);
+      if (el && !el.classList.contains('hidden')) {
+        return true;
       }
-    },
-    { passive: false }
-  );
+    }
+    return false;
+  }
 
-  // Rotación libre con clic y arrastre
-  domElement.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 && e.button !== 2) return;
-    isDragging = true;
-    lastMouseX = e.clientX;
-    lastMouseY = e.clientY;
-    idleOrbitTimer = 0;
-  });
+  function isDesktopMouseEvent(e) {
+    if (e && typeof e.pointerType === 'string' && e.pointerType) {
+      return e.pointerType === 'mouse';
+    }
+    if (Date.now() - lastTouchEndTime < 500) return false;
+    if (typeof window.matchMedia === 'function') {
+      return window.matchMedia('(pointer: fine)').matches;
+    }
+    return true;
+  }
 
-  window.addEventListener('pointermove', (e) => {
-    if (!isDragging) return;
-    const dx = e.clientX - lastMouseX;
-    const dy = e.clientY - lastMouseY;
-    lastMouseX = e.clientX;
-    lastMouseY = e.clientY;
+  function resetMouseTracking() {
+    hasLastMouse = false;
+    ignoreNextMouseMove = true;
+  }
 
+  function applyLookDelta(dx, dy, sensX, sensY) {
+    if (dx === 0 && dy === 0) return;
     if (mode === 'foot') {
-      footYaw -= dx * 0.006;
-      footPitch = THREE.MathUtils.clamp(footPitch + dy * 0.004, 0.08, 0.95);
+      footYaw -= dx * sensX;
+      footPitch = THREE.MathUtils.clamp(footPitch + dy * sensY, minFootPitch, maxFootPitch);
     } else {
-      orbitYawOffset -= dx * 0.0055;
-      pitch = THREE.MathUtils.clamp(pitch + dy * 0.004, 0.14, 1.05);
+      orbitYawOffset -= dx * sensX;
+      pitch = THREE.MathUtils.clamp(pitch + dy * sensY, minPitch, maxPitch);
     }
     idleOrbitTimer = 0;
-  });
+  }
 
-  window.addEventListener('pointerup', () => {
-    isDragging = false;
-  });
+  function exitPointerLock() {
+    pointerLockPending = false;
+    fallbackMouseLook = false;
+    hasLastMouse = false;
+    if (document.pointerLockElement === domElement && typeof document.exitPointerLock === 'function') {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // Ignorar errores si el documento ya no tiene foco
+      }
+    }
+    isPointerLocked = document.pointerLockElement === domElement;
+  }
+
+  function activateFallbackLook() {
+    if (disposed || isOverlayOpen()) return;
+    pointerLockPending = false;
+    fallbackMouseLook = true;
+    hasLastMouse = false;
+    ignoreNextMouseMove = false;
+  }
+
+  function requestPointerLock() {
+    if (disposed || isOverlayOpen()) return;
+    if (document.pointerLockElement === domElement) {
+      isPointerLocked = true;
+      fallbackMouseLook = false;
+      return;
+    }
+
+    if (typeof domElement.requestPointerLock !== 'function') {
+      activateFallbackLook();
+      return;
+    }
+
+    pointerLockPending = true;
+    try {
+      const result = domElement.requestPointerLock();
+      if (result && typeof result.then === 'function') {
+        result.catch(() => {
+          if (pointerLockPending) {
+            activateFallbackLook();
+          }
+        });
+      }
+    } catch {
+      activateFallbackLook();
+    }
+  }
+
+  function setUiBlocked(blocked) {
+    uiBlockedFlag = Boolean(blocked);
+    if (uiBlockedFlag) {
+      exitPointerLock();
+      isTouchDragging = false;
+      activeTouchId = null;
+    }
+  }
+
+  // --- Eventos de ratón / Pointer Lock (escritorio) ---
+  function onWheel(e) {
+    if (isOverlayOpen()) return;
+    e.preventDefault();
+    if (mode === 'foot') {
+      footDistance = THREE.MathUtils.clamp(
+        footDistance + e.deltaY * 0.005,
+        minFootDistance,
+        maxFootDistance
+      );
+    } else {
+      distance = THREE.MathUtils.clamp(distance + e.deltaY * 0.01, minDistance, maxDistance);
+    }
+  }
+
+  function onCanvasClick(e) {
+    if (disposed || e.button !== 0 || e.target !== domElement) return;
+    if (!isDesktopMouseEvent(e)) return;
+    if (isOverlayOpen()) return;
+    requestPointerLock();
+  }
+
+  function onPointerLockChange() {
+    const lockedNow = document.pointerLockElement === domElement;
+    pointerLockPending = false;
+    isPointerLocked = lockedNow;
+
+    if (lockedNow) {
+      fallbackMouseLook = false;
+      if (isOverlayOpen()) {
+        exitPointerLock();
+        return;
+      }
+      resetMouseTracking();
+    } else {
+      hasLastMouse = false;
+      ignoreNextMouseMove = false;
+    }
+  }
+
+  function onPointerLockError() {
+    if (pointerLockPending) {
+      activateFallbackLook();
+    }
+  }
+
+  function onDocumentMouseMove(e) {
+    if (disposed || !isPointerLocked) return;
+    if (isOverlayOpen()) {
+      exitPointerLock();
+      return;
+    }
+    if (ignoreNextMouseMove) {
+      ignoreNextMouseMove = false;
+      return;
+    }
+
+    const dx = THREE.MathUtils.clamp(e.movementX || 0, -maxMouseDelta, maxMouseDelta);
+    const dy = THREE.MathUtils.clamp(e.movementY || 0, -maxMouseDelta, maxMouseDelta);
+    const sx = (mode === 'foot' ? footSensitivityX : carSensitivityX) * sensScale;
+    const sy = (mode === 'foot' ? footSensitivityY : carSensitivityY) * sensScale;
+    applyLookDelta(dx, dy, sx, sy);
+  }
+
+  function onCanvasMouseEnter() {
+    hasLastMouse = false;
+  }
+
+  function onCanvasMouseLeave() {
+    hasLastMouse = false;
+  }
+
+  function onCanvasMouseMove(e) {
+    if (disposed || isPointerLocked || !fallbackMouseLook) return;
+    if (!isDesktopMouseEvent(e)) return;
+    if (isOverlayOpen()) {
+      fallbackMouseLook = false;
+      hasLastMouse = false;
+      return;
+    }
+
+    if (!hasLastMouse) {
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+      hasLastMouse = true;
+      return;
+    }
+
+    const dx = THREE.MathUtils.clamp(e.clientX - lastMouseX, -maxMouseDelta, maxMouseDelta);
+    const dy = THREE.MathUtils.clamp(e.clientY - lastMouseY, -maxMouseDelta, maxMouseDelta);
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+
+    const sx = (mode === 'foot' ? footSensitivityX : carSensitivityX) * sensScale;
+    const sy = (mode === 'foot' ? footSensitivityY : carSensitivityY) * sensScale;
+    applyLookDelta(dx, dy, sx, sy);
+  }
+
+  function onWindowKeyDown(e) {
+    if (e.key === 'Escape' && fallbackMouseLook) {
+      fallbackMouseLook = false;
+      hasLastMouse = false;
+    }
+  }
+
+  function onWindowBlur() {
+    fallbackMouseLook = false;
+    hasLastMouse = false;
+    isTouchDragging = false;
+    activeTouchId = null;
+  }
+
+  // --- Eventos táctiles (móvil) ---
+  function onTouchStart(e) {
+    if (disposed || isOverlayOpen()) return;
+    if (activeTouchId !== null || e.changedTouches.length === 0) return;
+    const touch = e.changedTouches[0];
+    activeTouchId = touch.identifier;
+    lastTouchX = touch.clientX;
+    lastTouchY = touch.clientY;
+    isTouchDragging = true;
+    idleOrbitTimer = 0;
+  }
+
+  function onTouchMove(e) {
+    if (disposed || !isTouchDragging || activeTouchId === null) return;
+    if (isOverlayOpen()) {
+      isTouchDragging = false;
+      activeTouchId = null;
+      return;
+    }
+
+    let matchedTouch = null;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === activeTouchId) {
+        matchedTouch = e.changedTouches[i];
+        break;
+      }
+    }
+    if (!matchedTouch) return;
+
+    e.preventDefault();
+    const dx = matchedTouch.clientX - lastTouchX;
+    const dy = matchedTouch.clientY - lastTouchY;
+    lastTouchX = matchedTouch.clientX;
+    lastTouchY = matchedTouch.clientY;
+
+    const sx = mode === 'foot' ? touchFootSensitivityX : touchCarSensitivityX;
+    const sy = mode === 'foot' ? touchFootSensitivityY : touchCarSensitivityY;
+    applyLookDelta(dx, dy, sx, sy);
+  }
+
+  function onTouchEnd(e) {
+    lastTouchEndTime = Date.now();
+    if (activeTouchId === null) return;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === activeTouchId) {
+        activeTouchId = null;
+        isTouchDragging = false;
+        break;
+      }
+    }
+  }
+
+  domElement.addEventListener('wheel', onWheel, { passive: false });
+  domElement.addEventListener('click', onCanvasClick);
+  domElement.addEventListener('mouseenter', onCanvasMouseEnter);
+  domElement.addEventListener('mouseleave', onCanvasMouseLeave);
+  domElement.addEventListener('mousemove', onCanvasMouseMove);
+  domElement.addEventListener('touchstart', onTouchStart, { passive: true });
+  domElement.addEventListener('touchmove', onTouchMove, { passive: false });
+  domElement.addEventListener('touchend', onTouchEnd, { passive: true });
+  domElement.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+  document.addEventListener('pointerlockchange', onPointerLockChange);
+  document.addEventListener('pointerlockerror', onPointerLockError);
+  document.addEventListener('mousemove', onDocumentMouseMove);
+  window.addEventListener('keydown', onWindowKeyDown);
+  window.addEventListener('blur', onWindowBlur);
 
   function setMode(nextMode, targetState) {
     if (nextMode === mode) return;
@@ -103,33 +380,53 @@ export function createFollowCamera(camera, domElement) {
     return (targetState?.heading || 0) + orbitYawOffset;
   }
 
+  function setSensitivity(scale) {
+    if (Number.isFinite(scale) && scale > 0) {
+      sensScale = scale;
+    }
+  }
+
   function snapTo(state) {
+    resetMouseTracking();
     if (mode === 'foot') {
-      footYaw = state.heading;
+      footYaw = state.heading || 0;
       const horiz = Math.cos(footPitch) * footDistance;
-      const vert = Math.sin(footPitch) * footDistance + 1.55 + (state.y || 0);
+      const vert = Math.sin(footPitch) * footDistance + 1.45 + (state.y || 0) * 0.55;
       currentPos.set(
         state.x + Math.sin(footYaw) * horiz,
         vert,
         state.z + Math.cos(footYaw) * horiz
       );
-      currentLookAt.set(state.x, 1.45 + (state.y || 0), state.z);
+      currentLookAt.set(
+        state.x - Math.sin(footYaw) * 0.9,
+        1.48 + (state.y || 0) * 0.6,
+        state.z - Math.cos(footYaw) * 0.9
+      );
     } else {
-      const yaw = state.heading + orbitYawOffset;
+      const yaw = (state.heading || 0) + orbitYawOffset;
       const horiz = Math.cos(pitch) * distance;
-      const vert = Math.sin(pitch) * distance + 1.8;
+      const vert = Math.sin(pitch) * distance + 1.7;
       currentPos.set(
         state.x + Math.sin(yaw) * horiz,
         vert,
         state.z + Math.cos(yaw) * horiz
       );
-      currentLookAt.set(state.x, 1.4, state.z);
+      currentLookAt.set(
+        state.x - Math.sin(state.heading || 0) * 3.2,
+        1.55,
+        state.z - Math.cos(state.heading || 0) * 3.2
+      );
     }
     camera.position.copy(currentPos);
     camera.lookAt(currentLookAt);
   }
 
   function update(state, dt) {
+    // Si se abrió algún modal/overlay mientras Pointer Lock estaba activo, liberarlo
+    if ((isPointerLocked || fallbackMouseLook) && isOverlayOpen()) {
+      exitPointerLock();
+    }
+
     const step = Math.min(dt, 0.05);
 
     if (mode === 'foot') {
@@ -167,8 +464,8 @@ export function createFollowCamera(camera, domElement) {
       return;
     }
 
-    // Modo coche: si el coche está en movimiento y el usuario no arrastra, realinear suavemente
-    if (!isDragging) {
+    // Modo coche: si el coche está en movimiento y el usuario no está orbitando, realinear suavemente
+    if (!isTouchDragging) {
       idleOrbitTimer += step;
       if (idleOrbitTimer > 1.6 && state.speedKmh > 6) {
         orbitYawOffset = THREE.MathUtils.lerp(orbitYawOffset, 0, Math.min(1, step * 2.2));
@@ -214,11 +511,38 @@ export function createFollowCamera(camera, domElement) {
     }
   }
 
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    exitPointerLock();
+
+    domElement.removeEventListener('wheel', onWheel);
+    domElement.removeEventListener('click', onCanvasClick);
+    domElement.removeEventListener('mouseenter', onCanvasMouseEnter);
+    domElement.removeEventListener('mouseleave', onCanvasMouseLeave);
+    domElement.removeEventListener('mousemove', onCanvasMouseMove);
+    domElement.removeEventListener('touchstart', onTouchStart);
+    domElement.removeEventListener('touchmove', onTouchMove);
+    domElement.removeEventListener('touchend', onTouchEnd);
+    domElement.removeEventListener('touchcancel', onTouchEnd);
+
+    document.removeEventListener('pointerlockchange', onPointerLockChange);
+    document.removeEventListener('pointerlockerror', onPointerLockError);
+    document.removeEventListener('mousemove', onDocumentMouseMove);
+    window.removeEventListener('keydown', onWindowKeyDown);
+    window.removeEventListener('blur', onWindowBlur);
+  }
+
   return {
     update,
     snapTo,
     setMode,
     getMode,
     getYaw,
+    setUiBlocked,
+    setSensitivity,
+    unlockPointer: exitPointerLock,
+    isPointerLocked: () => isPointerLocked,
+    dispose,
   };
 }

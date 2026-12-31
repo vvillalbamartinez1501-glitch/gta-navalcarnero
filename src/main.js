@@ -73,9 +73,14 @@ async function bootstrap() {
     return getExteriorState();
   }
 
+  function isInteractiveOverlayOpen() {
+    return Boolean(mapModal?.isOpen() || searchPanel?.isOpen() || hud.isDialogueOpen());
+  }
+
   function syncModalLock() {
-    const locked = Boolean(mapModal?.isOpen() || searchPanel?.isOpen());
-    hud.setControlsLocked(locked);
+    const modalOpen = Boolean(mapModal?.isOpen() || searchPanel?.isOpen());
+    hud.setControlsLocked(modalOpen);
+    followCamera?.setUiBlocked(modalOpen || hud.isDialogueOpen());
   }
 
   function setWaypoint(wp) {
@@ -185,6 +190,7 @@ async function bootstrap() {
       searchPanel?.toggle();
     },
     onClearWaypoint: clearWaypoint,
+    onDialogueChange: syncModalLock,
   });
 
   // Cerrar mapa completo, buscador o diálogo con Escape
@@ -238,7 +244,9 @@ async function bootstrap() {
   physics = createVehiclePhysics(cityAssets.collisionWorld, cityAssets.plazaCenter);
   character = createCharacter(scene);
   playerController = createPlayerController(cityAssets.collisionWorld);
-  followCamera = createFollowCamera(camera, renderer.domElement);
+  followCamera = createFollowCamera(camera, renderer.domElement, {
+    isUiBlocked: isInteractiveOverlayOpen,
+  });
   minimap = createMinimap(minimapCanvas, minimapNorth, mapData, cityAssets.landmarks);
 
   // 3b. Sistemas de interacciones, interiores y NPCs/peatones

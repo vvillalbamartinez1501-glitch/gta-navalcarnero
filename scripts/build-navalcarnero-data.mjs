@@ -57,6 +57,75 @@ const OVERPASS_ENDPOINTS = [
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const round2 = (n) => Math.round(n * 100) / 100;
 
+/**
+ * Normaliza nombres de lugares de OSM y corrige erratas conocidas en Navalcarnero.
+ */
+function normalizePlaceName(rawName) {
+  if (!rawName) return null;
+  let s = String(rawName).trim().replace(/\s+/g, ' ');
+  if (!s) return null;
+  if (/^hermita\s+(de\s+)?san\s+roque$/i.test(s)) {
+    return 'Ermita de San Roque';
+  }
+  s = s.replace(/^hermita\b/i, 'Ermita');
+  return s;
+}
+
+const IGNORED_AMENITIES = new Set([
+  'bench',
+  'waste_basket',
+  'waste_disposal',
+  'recycling',
+  'parking',
+  'parking_space',
+  'parking_entrance',
+  'bicycle_parking',
+  'motorcycle_parking',
+  'drinking_water',
+  'toilets',
+  'vending_machine',
+  'post_box',
+  'telephone',
+  'atm',
+  'charging_station',
+  'grit_bin',
+  'dog_toilet',
+  'water_point',
+  'fountain',
+  'bbq',
+  'picnic_table',
+  'shelter',
+  'clock',
+  'hunting_stand',
+  'taxi',
+  'give_box',
+  'lounger',
+]);
+
+function isRelevantPoiTags(tags) {
+  if (!tags) return false;
+  if (tags.highway === 'bus_stop' || tags.highway === 'crossing' || tags.highway === 'street_lamp') {
+    return false;
+  }
+  if (tags.amenity && IGNORED_AMENITIES.has(tags.amenity) && !tags.shop && !tags.healthcare && !tags.office && !tags.tourism && !tags.historic) {
+    return false;
+  }
+  return Boolean(
+    (tags.amenity && !IGNORED_AMENITIES.has(tags.amenity)) ||
+      tags.shop ||
+      tags.office ||
+      tags.healthcare ||
+      tags.tourism ||
+      tags.historic ||
+      tags.leisure === 'sports_centre' ||
+      tags.leisure === 'stadium' ||
+      tags.leisure === 'fitness_centre' ||
+      tags.leisure === 'swimming_pool' ||
+      tags.leisure === 'dance' ||
+      tags.public_transport === 'station'
+  );
+}
+
 async function readCache(filename) {
   if (FORCE_REFRESH) return null;
   try {
@@ -696,7 +765,7 @@ function parseOsmBuildingHeight(tags) {
 
 function extractSemanticTags(tags = {}) {
   return {
-    name: tags.name || null,
+    name: normalizePlaceName(tags.name || tags.brand || null),
     street: tags['addr:street'] || null,
     housenumber: tags['addr:housenumber'] || null,
     building: tags.building || null,
@@ -710,6 +779,67 @@ function extractSemanticTags(tags = {}) {
     office: tags.office || null,
     religion: tags.religion || null,
   };
+}
+
+function buildSemanticOverpassQuery(south, west, north, east) {
+  const bbox = `${south.toFixed(6)},${west.toFixed(6)},${north.toFixed(6)},${east.toFixed(6)}`;
+  return `
+[out:json][timeout:65];
+(
+  nwr["amenity"](${bbox});
+  nwr["shop"](${bbox});
+  nwr["office"](${bbox});
+  nwr["healthcare"](${bbox});
+  nwr["tourism"](${bbox});
+  nwr["historic"](${bbox});
+  nwr["leisure"~"^(sports_centre|stadium|fitness_centre|swimming_pool|dance)$"](${bbox});
+);
+out body;
+>;
+out skel qt;
+`.trim();
+}
+
+async function fetchSemanticOverpassData(south, west, north, east, cacheKey, maxRetries = 4) {
+  const cached = await readCache(cacheKey);
+  if (cached !== null) {
+    return { data: JSON.parse(cached), fromCache: true };
+  }
+
+  const query = buildSemanticOverpassQuery(south, west, north, east);
+  let lastErr = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const endpoint = OVERPASS_ENDPOINTS[attempt % OVERPASS_ENDPOINTS.length];
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'User-Agent': 'GTA-Navalcarnero-Builder/3.0',
+        },
+        body: 'data=' + encodeURIComponent(query),
+        signal: AbortSignal.timeout(70000),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} (${endpoint})`);
+      }
+      const text = await res.text();
+      if (!text.trim().startsWith('{')) {
+        throw new Error(`Respuesta no JSON de ${endpoint}`);
+      }
+      const data = JSON.parse(text);
+      await writeCache(cacheKey, text);
+      return { data, fromCache: false };
+    } catch (err) {
+      lastErr = err;
+      console.warn(`    [Overpass POIs] Intento ${attempt + 1} falló en ${endpoint}: ${err.message}`);
+      if (attempt < maxRetries) {
+        await sleep(1600 * Math.pow(2, attempt));
+      }
+    }
+  }
+  throw lastErr;
 }
 
 async function downloadOsmData() {
@@ -797,6 +927,114 @@ async function downloadOsmData() {
       console.error(`  [OSM ${t.label}] FALLO: ${err.message}`);
       failedTiles.push({ tile: t.label, error: err.message });
     }
+  }
+
+  // 1b. Descargar capa semántica completa de POIs y recintos (amenity, shop, office, healthcare, tourism, historic)
+  const semanticPolygons = [];
+  try {
+    const swAll = localToLatLon(-half, half);
+    const neAll = localToLatLon(half, -half);
+    const semCacheKey = `osm_semantic_v1_${half}.json`;
+    const { data: semData, fromCache: semFromCache } = await fetchSemanticOverpassData(
+      swAll.lat,
+      swAll.lon,
+      neAll.lat,
+      neAll.lon,
+      semCacheKey
+    );
+    console.log(
+      `  [OSM POIs/Semántica] ${semData.elements?.length || 0} elementos (${semFromCache ? 'caché' : 'red'})`
+    );
+
+    const semNodes = new Map();
+    const semWays = new Map();
+    const semRels = new Map();
+    for (const el of semData.elements || []) {
+      if (el.type === 'node') {
+        const loc = latLonToLocal(el.lat, el.lon);
+        const pt = { x: round2(loc.x), z: round2(loc.z) };
+        semNodes.set(el.id, pt);
+        if (!nodes.has(el.id)) nodes.set(el.id, pt);
+        if (el.tags && isRelevantPoiTags(el.tags)) {
+          poiNodes.set(el.id, { id: el.id, x: pt.x, z: pt.z, tags: el.tags });
+        }
+        if (el.tags?.['addr:street'] && !addrNodes.has(el.id)) {
+          addrNodes.set(el.id, {
+            id: el.id,
+            x: pt.x,
+            z: pt.z,
+            street: el.tags['addr:street'],
+            housenumber: el.tags['addr:housenumber'] || null,
+          });
+        }
+      } else if (el.type === 'way') {
+        semWays.set(el.id, el);
+        if (!ways.has(el.id) || (el.tags && !ways.get(el.id).tags)) {
+          ways.set(el.id, el);
+        }
+      } else if (el.type === 'relation') {
+        semRels.set(el.id, el);
+      }
+    }
+
+    for (const w of semWays.values()) {
+      if (!w.tags || !isRelevantPoiTags(w.tags) || !w.nodes || w.nodes.length < 3) continue;
+      const pts = w.nodes.map((id) => semNodes.get(id) || nodes.get(id)).filter(Boolean);
+      const poly = cleanPolygon(pts);
+      if (poly.length >= 3 && Math.abs(signedAreaXZ(poly)) >= 1.0) {
+        const stats = computePolyStats(poly);
+        semanticPolygons.push({
+          id: `sem_w${w.id}`,
+          polygon: poly,
+          stats,
+          tags: w.tags,
+        });
+        // Si no tiene building, también exponer su centroide como POI candidato
+        if (!w.tags.building && (w.tags.name || w.tags.brand)) {
+          poiNodes.set(`w${w.id}`, {
+            id: `w${w.id}`,
+            x: round2(stats.cx),
+            z: round2(stats.cz),
+            tags: w.tags,
+            fromWay: true,
+          });
+        }
+      }
+    }
+
+    for (const rel of semRels.values()) {
+      if (!rel.tags || !isRelevantPoiTags(rel.tags) || !rel.members) continue;
+      const outerWays = [];
+      for (const m of rel.members) {
+        if (m.type !== 'way' || m.role === 'inner') continue;
+        const w = semWays.get(m.ref) || ways.get(m.ref);
+        if (w?.nodes) outerWays.push(w.nodes);
+      }
+      const rings = stitchWaySegments(outerWays)
+        .map((nids) => cleanPolygon(nids.map((id) => semNodes.get(id) || nodes.get(id)).filter(Boolean)))
+        .filter((p) => p.length >= 3 && Math.abs(signedAreaXZ(p)) >= 1.0);
+      for (let i = 0; i < rings.length; i++) {
+        const poly = rings[i];
+        const stats = computePolyStats(poly);
+        semanticPolygons.push({
+          id: `sem_r${rel.id}_${i}`,
+          polygon: poly,
+          stats,
+          tags: rel.tags,
+        });
+        if (!rel.tags.building && (rel.tags.name || rel.tags.brand)) {
+          poiNodes.set(`r${rel.id}_${i}`, {
+            id: `r${rel.id}_${i}`,
+            x: round2(stats.cx),
+            z: round2(stats.cz),
+            tags: rel.tags,
+            fromWay: true,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`  [OSM POIs/Semántica] Aviso: no se pudo descargar capa semántica extra: ${err.message}`);
   }
 
   const osmBuildings = [];
@@ -933,7 +1171,7 @@ async function downloadOsmData() {
   }
 
   console.log(
-    `[Overpass OSM] Procesado: ${osmBuildings.length} edificios OSM (ways+relations), ${roads.length} tramos de calle, ${areas.length} plazas/parques, ${poiNodes.size} POIs, ${addrNodes.size} direcciones.`
+    `[Overpass OSM] Procesado: ${osmBuildings.length} edificios OSM (ways+relations), ${roads.length} tramos de calle, ${areas.length} plazas/parques, ${poiNodes.size} POIs, ${semanticPolygons.length} recintos semánticos, ${addrNodes.size} direcciones.`
   );
 
   return {
@@ -941,6 +1179,7 @@ async function downloadOsmData() {
     roads,
     areas,
     pois: Array.from(poiNodes.values()),
+    semanticPolygons,
     addrNodes: Array.from(addrNodes.values()),
     failedTiles,
   };
@@ -1029,7 +1268,7 @@ function classifyCategory({ type, amenity, shop, leisure, historic, tourism, hea
     amenity === 'post_office' ||
     amenity === 'courthouse' ||
     amenity === 'social_facility' ||
-    Boolean(healthcare) ||
+    (Boolean(healthcare) && healthcare !== 'pharmacy') ||
     Boolean(publicTransport) ||
     leisure === 'sports_centre' ||
     leisure === 'stadium' ||
@@ -1047,6 +1286,7 @@ function classifyCategory({ type, amenity, shop, leisure, historic, tourism, hea
     t === 'hotel' ||
     Boolean(shop) ||
     Boolean(office) ||
+    healthcare === 'pharmacy' ||
     amenity === 'restaurant' ||
     amenity === 'cafe' ||
     amenity === 'bar' ||
@@ -1056,7 +1296,11 @@ function classifyCategory({ type, amenity, shop, leisure, historic, tourism, hea
     amenity === 'pharmacy' ||
     amenity === 'fuel' ||
     amenity === 'marketplace' ||
+    amenity === 'veterinary' ||
+    amenity === 'dentist' ||
     tourism === 'hotel' ||
+    tourism === 'hostel' ||
+    tourism === 'guest_house' ||
     /mercadona|lidl|aldi|carrefour|dia |ahorramas|supermercado|farmacia|restaurante|hotel|centro comercial|banco|caixa|santander|bbva/i.test(nm)
   ) {
     return 'commercial';
@@ -1086,24 +1330,50 @@ function resolveUseLabel(sem, category) {
   if (sem.historic) return 'Edificio histórico';
   if (sem.tourism === 'museum') return 'Museo';
   if (sem.amenity === 'townhall') return 'Ayuntamiento';
-  if (sem.amenity === 'school' || sem.type === 'school') return 'Centro educativo';
+  if (sem.amenity === 'school' || sem.type === 'school') return 'Colegio / Instituto';
+  if (sem.amenity === 'college' || sem.amenity === 'university') return 'Centro educativo';
   if (sem.amenity === 'kindergarten') return 'Escuela infantil';
-  if (sem.amenity === 'hospital' || sem.amenity === 'clinic' || sem.healthcare) return 'Centro sanitario';
+  if (sem.amenity === 'pharmacy' || sem.healthcare === 'pharmacy') return 'Farmacia';
+  if (sem.amenity === 'dentist' || sem.healthcare === 'dentist') return 'Clínica dental';
+  if (sem.amenity === 'veterinary') return 'Veterinario';
+  if (sem.amenity === 'hospital' || sem.amenity === 'clinic' || sem.amenity === 'doctors' || sem.healthcare) return 'Centro de salud';
   if (sem.amenity === 'police') return 'Policía';
+  if (sem.amenity === 'fire_station') return 'Bomberos';
   if (sem.amenity === 'library') return 'Biblioteca';
-  if (sem.amenity === 'pharmacy') return 'Farmacia';
-  if (sem.amenity === 'restaurant' || sem.amenity === 'cafe' || sem.amenity === 'bar') return 'Hostelería';
+  if (sem.amenity === 'courthouse') return 'Juzgado';
+  if (sem.amenity === 'post_office') return 'Correos';
+  if (sem.amenity === 'community_centre' || sem.amenity === 'arts_centre') return 'Centro cultural';
+  if (sem.amenity === 'social_facility') return 'Centro social';
+  if (sem.amenity === 'theatre' || sem.amenity === 'cinema') return 'Teatro / Cine';
+  if (sem.amenity === 'restaurant') return 'Restaurante';
+  if (sem.amenity === 'bar' || sem.amenity === 'pub') return 'Bar';
+  if (sem.amenity === 'cafe') return 'Cafetería';
+  if (sem.amenity === 'fast_food') return 'Comida rápida';
   if (sem.amenity === 'bank') return 'Banco';
+  if (sem.amenity === 'fuel') return 'Gasolinera';
+  if (sem.amenity === 'marketplace') return 'Mercado';
   if (sem.shop === 'supermarket') return 'Supermercado';
+  if (sem.shop === 'convenience' || sem.shop === 'greengrocer') return 'Alimentación';
+  if (sem.shop === 'bakery') return 'Panadería';
+  if (sem.shop === 'butcher') return 'Carnicería';
+  if (sem.shop === 'clothes' || sem.shop === 'shoes') return 'Moda / Calzado';
+  if (sem.shop === 'hairdresser' || sem.shop === 'beauty') return 'Peluquería / Estética';
+  if (sem.shop === 'hardware' || sem.shop === 'doityourself') return 'Ferretería';
+  if (sem.shop === 'books' || sem.shop === 'stationery') return 'Librería / Papelería';
+  if (sem.shop === 'optician') return 'Óptica';
+  if (sem.shop === 'florist') return 'Floristería';
+  if (sem.shop === 'car' || sem.shop === 'car_repair') return 'Motor / Taller';
   if (sem.shop) return 'Comercio';
-  if (sem.leisure === 'sports_centre' || sem.leisure === 'stadium') return 'Instalación deportiva';
+  if (sem.office) return 'Oficina';
+  if (sem.tourism === 'hotel' || sem.tourism === 'hostel' || sem.tourism === 'guest_house') return 'Hotel / Alojamiento';
+  if (sem.leisure === 'sports_centre' || sem.leisure === 'stadium' || sem.leisure === 'fitness_centre') return 'Instalación deportiva';
   if (sem.publicTransport) return 'Transporte público';
 
   switch (category) {
     case 'public':
-      return 'Edificio público';
+      return 'Institución pública';
     case 'commercial':
-      return 'Comercial';
+      return 'Comercio';
     case 'industrial':
       return 'Industrial / Nave';
     case 'religious':
@@ -1345,13 +1615,22 @@ async function main() {
   const osmBuildingIndex = buildSpatialIndex(osmRes.osmBuildings, 45);
   const matchedOsmIds = new Set();
 
+  const relevantPois = osmRes.pois.filter(
+    (p) =>
+      Math.abs(p.x) <= MAP_RADIUS + 100 &&
+      Math.abs(p.z) <= MAP_RADIUS + 100 &&
+      isRelevantPoiTags(p.tags)
+  );
+
   const poiIndex = buildSpatialIndex(
-    osmRes.pois.map((p) => ({
+    relevantPois.map((p) => ({
       ...p,
       stats: { minX: p.x - 1, maxX: p.x + 1, minZ: p.z - 1, maxZ: p.z + 1 },
     })),
     40
   );
+
+  const semanticPolyIndex = buildSpatialIndex(osmRes.semanticPolygons || [], 60);
 
   const addrIndex = buildSpatialIndex(
     osmRes.addrNodes.map((a) => ({
@@ -1386,7 +1665,7 @@ async function main() {
 
     const sem = {
       type: bType,
-      name: matchedOsm?.name || poiTags?.name || null,
+      name: normalizePlaceName(matchedOsm?.name || poiTags?.name || poiTags?.brand || null),
       amenity: matchedOsm?.amenity || poiTags?.amenity || null,
       shop: matchedOsm?.shop || poiTags?.shop || null,
       leisure: matchedOsm?.leisure || poiTags?.leisure || null,
@@ -1436,38 +1715,39 @@ async function main() {
     return Math.hypot(dx, dz);
   }
 
-  function findOsmAndPoiMatches(poly, stats) {
-    const osmCands = osmBuildingIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 2);
-    let matchedOsm = null;
-    for (const ob of osmCands) {
-      if (!bboxesOverlap(stats, ob.stats, 0)) continue;
-      if (
-        pointInPolygon(stats.cx, stats.cz, ob.polygon) ||
-        pointInPolygon(ob.stats.cx, ob.stats.cz, poly)
-      ) {
-        matchedOsm = ob;
-        matchedOsmIds.add(ob.id);
-        if (ob.name) break;
-      }
-    }
-
+  function findPoiAndAddrMatches(poly, stats, matchedOsm = null) {
     let poiTags = null;
     const poiCands = poiIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 6);
     // 1. Priorizar POI estrictamente contenido dentro de la huella del edificio
     for (const poi of poiCands) {
+      if (poi.fromWay) continue;
       if (pointInPolygon(poi.x, poi.z, poly)) {
         poiTags = poi.tags;
         usedPoiIds.add(poi.id);
         break;
       }
     }
-    // 2. Si no hay POI dentro ni nombre OSM, comprobar POI pegado a la fachada/puerta (<= 5m)
+    // 2. Comprobar recintos semánticos OSM (p. ej. parcela de colegio, centro de salud, policía, supermercado)
+    if (!poiTags) {
+      const semCands = semanticPolyIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 2);
+      let bestArea = Infinity;
+      for (const sp of semCands) {
+        if (!bboxesOverlap(stats, sp.stats, 0)) continue;
+        if (pointInPolygon(stats.cx, stats.cz, sp.polygon)) {
+          // Preferir el recinto más específico (menor área)
+          if (sp.stats.area < bestArea) {
+            bestArea = sp.stats.area;
+            poiTags = sp.tags;
+          }
+        }
+      }
+    }
+    // 3. Si no hay POI dentro ni nombre OSM, comprobar POI pegado a la fachada/puerta (<= 5m)
     if (!poiTags && !matchedOsm?.name) {
       let bestPoi = null;
       let bestD = 5.0;
       for (const poi of poiCands) {
-        if (usedPoiIds.has(poi.id)) continue;
-        // Ignorar paradas de autobús / plazas / barrios que no son edificios
+        if (poi.fromWay || usedPoiIds.has(poi.id)) continue;
         if (poi.tags?.place || poi.tags?.highway === 'bus_stop') continue;
         const d = distToBbox(poi.x, poi.z, stats);
         if (d < bestD) {
@@ -1492,6 +1772,25 @@ async function main() {
       }
     }
 
+    return { poiTags, addrMatch };
+  }
+
+  function findOsmAndPoiMatches(poly, stats) {
+    const osmCands = osmBuildingIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 2);
+    let matchedOsm = null;
+    for (const ob of osmCands) {
+      if (!bboxesOverlap(stats, ob.stats, 0)) continue;
+      if (
+        pointInPolygon(stats.cx, stats.cz, ob.polygon) ||
+        pointInPolygon(ob.stats.cx, ob.stats.cz, poly)
+      ) {
+        matchedOsm = ob;
+        matchedOsmIds.add(ob.id);
+        if (ob.name) break;
+      }
+    }
+
+    const { poiTags, addrMatch } = findPoiAndAddrMatches(poly, stats, matchedOsm);
     return { matchedOsm, poiTags, addrMatch };
   }
 
@@ -1681,6 +1980,8 @@ async function main() {
       heightSource = 'default';
     }
 
+    const { poiTags, addrMatch } = findPoiAndAddrMatches(poly, stats, ob);
+
     finalBuildings.push(
       buildBuildingEntry({
         id: ob.id,
@@ -1693,18 +1994,83 @@ async function main() {
         source: 'osm',
         baseType: ob.type || 'yes',
         matchedOsm: ob,
-        poiTags: null,
-        addrMatch: null,
+        poiTags,
+        addrMatch,
       })
     );
     osmOnlyBuildingCount++;
   }
 
-  // 6. Detectar monumentos emblemáticos
+  // 6. Construir array estructurado de POIs (comercios, escuelas, centros de salud, farmacias, bibliotecas, policía, bares/restaurantes...)
+  const exportedPois = [];
+  const seenPoiKeys = new Set();
+  for (const poi of relevantPois) {
+    const tags = poi.tags || {};
+    const sem = {
+      type: mapPoiToBuildingType(tags) || 'yes',
+      name: normalizePlaceName(tags.name || tags.brand || null),
+      amenity: tags.amenity || null,
+      shop: tags.shop || null,
+      leisure: tags.leisure || null,
+      historic: tags.historic || null,
+      tourism: tags.tourism || null,
+      healthcare: tags.healthcare || null,
+      publicTransport: tags.public_transport || null,
+      office: tags.office || null,
+      religion: tags.religion || null,
+    };
+
+    const category = classifyCategory(sem);
+    const useLabel = resolveUseLabel(sem, category);
+    // Para POIs sin nombre, solo conservar si tienen un uso concreto relevante (p.ej. Farmacia, Supermercado, Colegio, Policía, Biblioteca)
+    const finalName =
+      sem.name ||
+      ([
+        'Farmacia',
+        'Supermercado',
+        'Colegio / Instituto',
+        'Escuela infantil',
+        'Centro de salud',
+        'Biblioteca',
+        'Policía',
+        'Ayuntamiento',
+        'Correos',
+        'Gasolinera',
+      ].includes(useLabel)
+        ? useLabel
+        : null);
+
+    if (!finalName) continue;
+
+    // Deduplicar POIs muy cercanos con el mismo nombre (p. ej. nodo + way del mismo sitio)
+    const dedupKey = `${finalName.toLowerCase()}_${Math.round(poi.x / 25)}_${Math.round(poi.z / 25)}`;
+    if (seenPoiKeys.has(dedupKey)) continue;
+    seenPoiKeys.add(dedupKey);
+
+    let street = tags['addr:street'] || null;
+    const housenumber = tags['addr:housenumber'] || null;
+    if (!street) {
+      street = namedRoadIndex.findNearest(poi.x, poi.z, 220);
+    }
+
+    const poiEntry = {
+      id: `poi_${poi.id}`,
+      name: finalName,
+      category,
+      use: useLabel,
+      x: round2(poi.x),
+      z: round2(poi.z),
+    };
+    if (street) poiEntry.street = housenumber ? `${street}, ${housenumber}` : street;
+    exportedPois.push(poiEntry);
+  }
+
+  // 7. Detectar monumentos emblemáticos
   const { landmarks } = detectLandmarks(finalBuildings, osmRes.areas, osmRes.pois);
 
   const heightStats = { catastro: 0, osm: 0, default: 0 };
   const categoryStats = {};
+  const poiCategoryStats = {};
   let namedBuildings = 0;
   let streetAssignedBuildings = 0;
 
@@ -1713,6 +2079,9 @@ async function main() {
     categoryStats[b.category] = (categoryStats[b.category] || 0) + 1;
     if (b.name) namedBuildings++;
     if (b.street) streetAssignedBuildings++;
+  }
+  for (const p of exportedPois) {
+    poiCategoryStats[p.category] = (poiCategoryStats[p.category] || 0) + 1;
   }
 
   const output = {
@@ -1737,9 +2106,12 @@ async function main() {
       semanticStats: {
         namedBuildings,
         streetAssignedBuildings,
+        totalPois: exportedPois.length,
+        poiCategoryStats,
       },
     },
     landmarks,
+    pois: exportedPois,
     buildings: finalBuildings,
     roads: osmRes.roads,
     areas: osmRes.areas,
@@ -1765,6 +2137,7 @@ async function main() {
   console.log(`    - Bajo rasante omitidas: ${skippedUndergroundParts}`);
   console.log(`  Alturas:                   ${JSON.stringify(heightStats)}`);
   console.log(`  Categorías:                ${JSON.stringify(categoryStats)}`);
+  console.log(`  POIs exportados:           ${exportedPois.length} (${JSON.stringify(poiCategoryStats)})`);
   console.log(`  Con nombre propio:         ${namedBuildings} (${((namedBuildings / Math.max(1, finalBuildings.length)) * 100).toFixed(1)}%)`);
   console.log(`  Con calle asignada:        ${streetAssignedBuildings} (${((streetAssignedBuildings / Math.max(1, finalBuildings.length)) * 100).toFixed(1)}%)`);
   console.log(`  Tramos de calle:           ${osmRes.roads.length}`);
