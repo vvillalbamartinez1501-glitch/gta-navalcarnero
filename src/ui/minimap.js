@@ -56,12 +56,20 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
     octx.stroke();
   }
 
-  // 3. Edificios (con soporte de patios/huecos mediante evenodd)
-  octx.fillStyle = '#2c3340';
-  octx.strokeStyle = '#1f242e';
+  // 3. Edificios diferenciados por categoría/uso (con soporte de patios/huecos mediante evenodd)
+  const CATEGORY_MAP_COLORS = {
+    residential: '#343c4a',
+    public: '#2d5d7b',
+    commercial: '#7a5429',
+    industrial: '#434f5e',
+    religious: '#7d4430',
+  };
+
+  octx.strokeStyle = '#1a1f29';
   octx.lineWidth = 0.6;
   for (const b of mapData.buildings || []) {
     if (!b.polygon || b.polygon.length < 3) continue;
+    octx.fillStyle = CATEGORY_MAP_COLORS[b.category] || CATEGORY_MAP_COLORS.residential;
     octx.beginPath();
     octx.moveTo(toOffX(b.polygon[0].x), toOffY(b.polygon[0].z));
     for (let i = 1; i < b.polygon.length; i++) {
@@ -113,6 +121,34 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
 
   // Zoom del minimapa: cuántos píxeles del minimapa por metro del mundo
   const zoomFactor = 1.65;
+
+  // Etiquetas clave (monumentos + edificios públicos/comerciales/religiosos importantes) para orientación
+  const keyLabels = [];
+  const seenLabelNames = new Set();
+  for (const lm of landmarks) {
+    if (!lm.name) continue;
+    seenLabelNames.add(lm.name.toLowerCase());
+    keyLabels.push({ name: lm.name, x: lm.x, z: lm.z, color: '#fbbf24', priority: 3 });
+  }
+  for (const b of mapData.buildings || []) {
+    if (!b.name || !b.polygon || b.polygon.length < 3) continue;
+    if (b.category !== 'public' && b.category !== 'religious' && b.category !== 'commercial') continue;
+    const key = b.name.toLowerCase();
+    if (seenLabelNames.has(key)) continue;
+    seenLabelNames.add(key);
+    let sx = 0, sz = 0;
+    for (const p of b.polygon) {
+      sx += p.x;
+      sz += p.z;
+    }
+    keyLabels.push({
+      name: b.name.length > 22 ? b.name.slice(0, 21) + '…' : b.name,
+      x: sx / b.polygon.length,
+      z: sz / b.polygon.length,
+      color: b.category === 'public' ? '#7dd3fc' : b.category === 'religious' ? '#fdba74' : '#fcd34d',
+      priority: b.category === 'public' || b.category === 'religious' ? 2 : 1,
+    });
+  }
 
   function update(state, extras = {}) {
     const { waypoint = null, carState = null, isOnFoot = false } = extras;
@@ -188,6 +224,51 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
       ctx.restore();
     }
 
+    ctx.restore();
+
+    // Etiquetas horizontales limpias para monumentos/edificios clave visibles dentro del minimapa
+    const cosH = Math.cos(state.heading);
+    const sinH = Math.sin(state.heading);
+    const visibleLabels = [];
+    for (const lbl of keyLabels) {
+      const dx = (lbl.x - state.x) * scale * zoomFactor;
+      const dz = (lbl.z - state.z) * scale * zoomFactor;
+      const rx = dx * cosH - dz * sinH;
+      const ry = dx * sinH + dz * cosH;
+      const distPx = Math.hypot(rx, ry);
+      if (distPx > 18 && distPx < half - 22) {
+        visibleLabels.push({ ...lbl, sx: half + rx, sy: half + ry, distPx });
+      }
+    }
+    visibleLabels.sort((a, b) => b.priority - a.priority || a.distPx - b.distPx);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(half, half, half - 4, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.font = '600 9px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const drawnBoxes = [];
+    for (const lbl of visibleLabels) {
+      if (drawnBoxes.length >= 3) break;
+      const tw = ctx.measureText(lbl.name).width + 8;
+      const th = 13;
+      const bx = lbl.sx - tw / 2;
+      const by = lbl.sy - 14;
+      const overlaps = drawnBoxes.some(
+        (box) => !(bx + tw < box.x || bx > box.x + box.w || by + th < box.y || by > box.y + box.h)
+      );
+      if (overlaps) continue;
+      drawnBoxes.push({ x: bx, y: by, w: tw, h: th });
+
+      ctx.fillStyle = 'rgba(12, 16, 24, 0.78)';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, th, 3);
+      ctx.fill();
+      ctx.fillStyle = lbl.color;
+      ctx.fillText(lbl.name, lbl.sx, by + th / 2 + 0.5);
+    }
     ctx.restore();
 
     // Indicador en el borde del minimapa si el destino queda fuera del radio visible

@@ -243,6 +243,57 @@ body,
   box-shadow: 0 0 10px var(--accent);
 }
 
+.building-info-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: min(380px, 82vw);
+  padding: 7px 13px;
+  border-radius: 12px;
+  background: rgba(14, 18, 26, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+
+.building-info-pill.hidden {
+  display: none;
+}
+
+.building-info-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #6aa7c9;
+}
+
+.building-info-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.building-info-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.building-info-meta {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Banner de monumento cercano */
 .landmark-toast {
   position: absolute;

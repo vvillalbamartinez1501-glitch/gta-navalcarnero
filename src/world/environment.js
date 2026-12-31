@@ -63,7 +63,7 @@ const TIME_PRESETS = {
  */
 export function createEnvironment(scene, renderer) {
   // Cielo con shader de degradado suave
-  const skyGeo = new THREE.SphereGeometry(1900, 32, 20);
+  const skyGeo = new THREE.SphereGeometry(2600, 32, 20);
   const skyUniforms = {
     topColor: { value: TIME_PRESETS.day.skyTop.clone() },
     horizonColor: { value: TIME_PRESETS.day.skyHorizon.clone() },

@@ -242,10 +242,13 @@ async function fetchFromOverpass(onProgress) {
  *  3. Descarga en directo desde Overpass API (y guarda en `localStorage`)
  */
 export async function loadNavalcarneroMap(onProgress) {
-  // 1. Intentar cargar el JSON estático pre-descargado en public/navalcarnero.json
+  // 1. Intentar cargar el JSON estático pre-descargado en public/navalcarnero.json (con cache-busting por deploy)
   try {
     onProgress?.('Cargando mapa real de Navalcarnero...', 15);
-    const res = await fetch('./navalcarnero.json', { cache: 'default' });
+    const buildVer = typeof __BUILD_VERSION__ !== 'undefined' ? __BUILD_VERSION__ : 'dev';
+    const res = await fetch(`./navalcarnero.json?v=${encodeURIComponent(buildVer)}`, {
+      cache: 'no-cache',
+    });
     if (res.ok) {
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('json') || contentType.includes('text/plain') || contentType === '') {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createInteriorScene, normalizeInteriorType } from '../interiors/interiorRegistry.js';
 
 /**
  * Sistema modular de interiores con máquina de estados ('exterior' <-> 'interior').
@@ -642,6 +643,7 @@ export function createInteriorManager({
   let currentRoom = null;
   let exteriorSnapshot = null;
   let exitPromptActive = false;
+  let activeInteractable = null;
   let elapsed = 0;
 
   // Estado del jugador dentro del interior (misma interfaz que playerController.state)
@@ -691,10 +693,39 @@ export function createInteriorManager({
     };
 
     await runFadeTransition(() => {
+      if (currentRoom?.dispose) {
+        currentRoom.dispose();
+      }
       disposeSceneChildren(interiorScene);
 
-      const builder = INTERIOR_BUILDERS[location.interiorType] || INTERIOR_BUILDERS.generic;
-      currentRoom = builder(interiorScene);
+      const registryType = normalizeInteriorType(location.interiorType);
+      if (registryType) {
+        const template = createInteriorScene(registryType, { title: location.title });
+        interiorScene.background = new THREE.Color(template.backgroundColor ?? '#161820');
+        interiorScene.add(template.group);
+        currentRoom = {
+          bounds: null,
+          obstacles: template.colliders || [],
+          exitPoint: {
+            x: template.exitZone?.x ?? 0,
+            z: template.exitZone?.z ?? 7,
+            radius: template.exitZone?.radius ?? 1.85,
+            label: template.exitZone?.label || 'Salir al exterior',
+          },
+          spawnPoint: {
+            x: template.spawnPoint?.x ?? 0,
+            z: template.spawnPoint?.z ?? 5.5,
+            heading: template.spawnPoint?.rotationY ?? 0,
+          },
+          interactables: template.interactables || [],
+          updateTemplate: template.update || null,
+          dispose: template.dispose || null,
+          exitRing: null,
+        };
+      } else {
+        const builder = INTERIOR_BUILDERS[location.interiorType] || INTERIOR_BUILDERS.generic;
+        currentRoom = builder(interiorScene);
+      }
       currentLocation = location;
 
       // Re-parentar el personaje del jugador a la escena interior
@@ -720,6 +751,7 @@ export function createInteriorManager({
 
       state = 'interior';
       exitPromptActive = false;
+      activeInteractable = null;
       onStateChange?.('interior', currentLocation);
     });
 
@@ -733,6 +765,9 @@ export function createInteriorManager({
     const finishExit = () => {
       interiorScene.remove(character.mesh);
       exteriorScene.add(character.mesh);
+      if (currentRoom?.dispose) {
+        currentRoom.dispose();
+      }
       disposeSceneChildren(interiorScene);
 
       if (exteriorSnapshot && playerController) {
@@ -748,6 +783,7 @@ export function createInteriorManager({
       currentRoom = null;
       currentLocation = null;
       exitPromptActive = false;
+      activeInteractable = null;
       interiorPlayerState.active = false;
       state = 'exterior';
       onStateChange?.('exterior', null);
@@ -809,12 +845,14 @@ export function createInteriorManager({
     interiorPlayerState.x += interiorPlayerState.vx * step;
     interiorPlayerState.z += interiorPlayerState.vz * step;
 
-    // Colisión con las paredes de la habitación
-    const b = currentRoom.bounds;
-    interiorPlayerState.x = THREE.MathUtils.clamp(interiorPlayerState.x, b.minX, b.maxX);
-    interiorPlayerState.z = THREE.MathUtils.clamp(interiorPlayerState.z, b.minZ, b.maxZ);
+    // Colisión con las paredes de la habitación (si usa límites simples)
+    if (currentRoom.bounds) {
+      const b = currentRoom.bounds;
+      interiorPlayerState.x = THREE.MathUtils.clamp(interiorPlayerState.x, b.minX, b.maxX);
+      interiorPlayerState.z = THREE.MathUtils.clamp(interiorPlayerState.z, b.minZ, b.maxZ);
+    }
 
-    // Colisión AABB sencilla con muebles/obstáculos interiores
+    // Colisión AABB sencilla con muros y muebles/obstáculos interiores
     const r = 0.36;
     for (const obs of currentRoom.obstacles) {
       const cx = THREE.MathUtils.clamp(interiorPlayerState.x, obs.minX, obs.maxX);
@@ -849,10 +887,35 @@ export function createInteriorManager({
     character.updateVisuals(interiorPlayerState, step);
     followCamera.update(interiorPlayerState, step);
 
+    // Actualizar animaciones, relojes, pantallas y NPCs de plantillas avanzadas
+    if (currentRoom.updateTemplate) {
+      currentRoom.updateTemplate(step, {
+        x: interiorPlayerState.x,
+        y: interiorPlayerState.y,
+        z: interiorPlayerState.z,
+      });
+    }
+
     // Animar anillo de salida y comprobar proximidad a la puerta
     const ep = currentRoom.exitPoint;
     const distExit = Math.hypot(interiorPlayerState.x - ep.x, interiorPlayerState.z - ep.z);
     exitPromptActive = distExit <= ep.radius;
+
+    // Comprobar interactuables interiores cercanos (NPCs, pizarra, timbre, mostradores...)
+    activeInteractable = null;
+    if (!exitPromptActive && Array.isArray(currentRoom.interactables)) {
+      let bestDist = Infinity;
+      for (const item of currentRoom.interactables) {
+        const pos = item.position;
+        if (!pos) continue;
+        const d = Math.hypot(interiorPlayerState.x - pos.x, interiorPlayerState.z - pos.z);
+        const rad = item.radius || 2.0;
+        if (d <= rad && d < bestDist) {
+          bestDist = d;
+          activeInteractable = item;
+        }
+      }
+    }
 
     if (currentRoom.exitRing) {
       const pulse = 1 + Math.sin(elapsed * 3.5) * 0.08;
@@ -871,5 +934,7 @@ export function createInteriorManager({
     getCurrentLocation: () => currentLocation,
     getPlayerState: () => interiorPlayerState,
     isNearExit: () => exitPromptActive,
+    getExitLabel: () => currentRoom?.exitPoint?.label || 'Salir al exterior',
+    getActiveInteractable: () => activeInteractable,
   };
 }

@@ -41,7 +41,7 @@ async function bootstrap() {
     60,
     window.innerWidth / window.innerHeight,
     0.3,
-    2400
+    2800
   );
 
   // Referencias que se inicializan tras cargar el mapa
@@ -159,6 +159,18 @@ async function bootstrap() {
       if (interiorManager?.isInside()) {
         if (interiorManager.isNearExit()) {
           interiorManager.exit({ playerController, followCamera });
+          return;
+        }
+        const item = interiorManager.getActiveInteractable?.();
+        if (item?.onInteract) {
+          const result = item.onInteract();
+          if (result && (result.message || result.lines)) {
+            hud.openDialogue({
+              speaker: result.title || item.label || 'Interior',
+              role: interiorManager.getCurrentLocation()?.title || 'Navalcarnero',
+              lines: result.lines || [result.message],
+            });
+          }
         }
         return;
       }
@@ -248,26 +260,37 @@ async function bootstrap() {
   });
 
   for (const loc of INTERACTIVE_LOCATIONS) {
-    const pos = resolveLocationPosition(loc, cityAssets.landmarks, playerController.findSafePoint);
+    const pos = resolveLocationPosition(
+      loc,
+      cityAssets.landmarks,
+      playerController.findSafePoint,
+      mapData.buildings
+    );
+    const resolvedTitle = pos.matchedBuildingName || loc.title;
+    const resolvedLabel = pos.matchedBuildingName
+      ? `Entrar en ${pos.matchedBuildingName}`
+      : loc.label;
+    const resolvedLoc = { ...loc, title: resolvedTitle, label: resolvedLabel };
+
     interactionSystem.registerZone({
-      id: loc.id,
-      type: loc.type,
+      id: resolvedLoc.id,
+      type: resolvedLoc.type,
       x: pos.x,
       z: pos.z,
-      radius: loc.radius,
-      label: loc.label,
-      data: loc,
+      radius: resolvedLoc.radius,
+      label: resolvedLoc.label,
+      data: resolvedLoc,
       onInteract: () => {
-        if (loc.type === 'interior') {
-          interiorManager.enter(loc, {
+        if (resolvedLoc.type === 'interior') {
+          interiorManager.enter(resolvedLoc, {
             playerState: playerController.state,
             followCamera,
           });
-        } else if (loc.type === 'info') {
+        } else if (resolvedLoc.type === 'info') {
           hud.openDialogue({
-            speaker: loc.title,
-            role: loc.role || 'Información local',
-            lines: loc.dialogue,
+            speaker: resolvedLoc.title,
+            role: resolvedLoc.role || 'Información local',
+            lines: resolvedLoc.dialogue,
           });
         }
       },
@@ -385,11 +408,20 @@ async function bootstrap() {
     if (interiorManager?.isInside()) {
       interiorManager.update(input, followCamera, dt);
       const interiorState = interiorManager.getPlayerState();
-      hud.setInteractionPrompt(
-        interiorManager.isNearExit()
-          ? { label: 'Salir al exterior', type: 'interior' }
-          : null
-      );
+      const activeInteriorItem = interiorManager.getActiveInteractable?.();
+      if (interiorManager.isNearExit()) {
+        hud.setInteractionPrompt({
+          label: interiorManager.getExitLabel?.() || 'Salir al exterior',
+          type: 'interior',
+        });
+      } else if (activeInteriorItem) {
+        hud.setInteractionPrompt({
+          label: activeInteriorItem.label || 'Interactuar',
+          type: activeInteriorItem.type === 'npc' ? 'npc' : 'info',
+        });
+      } else {
+        hud.setInteractionPrompt(null);
+      }
       hud.update(interiorState, dt, {
         isOnFoot: true,
         nearCar: false,

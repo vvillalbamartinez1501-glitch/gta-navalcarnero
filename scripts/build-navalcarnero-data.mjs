@@ -1,16 +1,19 @@
 /**
  * Script de ingesta exhaustiva (coste 0 €) para Navalcarnero (Madrid):
- *  1. Descarga por teselas desde INSPIRE WFS del Catastro español:
- *     - `bu:Building` (uso catastral, referencias, huellas fallback y MultiPolygon)
- *     - `bu:BuildingPart` (geometrías 2.5D exactas con patios/huecos `gml:interior` y `numberOfFloorsAboveGround`)
- *  2. Descarga por teselas desde Overpass API (OpenStreetMap):
- *     - `way` y `relation` para calles (`highway`), plazas/parques (`leisure`, `landuse`, `place=square`)
- *     - `way` y `relation` de `building` + nodos POI (`name`, `amenity`, `historic`, `tourism`, `building`)
- *  3. Caché en disco en `.cache/map-tiles/` con reintentos exponenciales, subdivisión automática
- *     si una tesela excede límites y pausas entre peticiones.
- *  4. Fusión espacial: conserva todas las huellas válidas del Catastro, enriquece nombres/tipos/alturas
- *     desde OSM por solape/proximidad, y añade edificios de OSM no presentes en Catastro.
- *  5. Detecta los monumentos emblemáticos de Navalcarnero y guarda `public/navalcarnero.json`.
+ *  1. Cubre todo el término urbano y barrios/polígonos colindantes (4.8 km x 4.8 km):
+ *     Centro histórico, La Dehesa, El Pinar, San Andrés, Arroyo de los Combos,
+ *     polígonos industriales (Alparrache / Los Llanos) y accesos A-5.
+ *  2. Descarga por rejilla densa de teselas con caché en `.cache/map-tiles/` y reintentos:
+ *     - INSPIRE WFS del Catastro español (`bu:Building` y `bu:BuildingPart`), extrayendo
+ *       todos los polígonos (`MultiPolygon`, `PolygonPatch`, `Polygon`), patios/huecos
+ *       interiores (`gml:interior`) y alturas reales (`numberOfFloorsAboveGround`).
+ *     - OpenStreetMap (Overpass) descargando `way` y `relation` de edificios, TODAS las vías
+ *       `highway` sin filtros restrictivos, plazas/parques y nodos semánticos/direcciones.
+ *  3. Fusiona Catastro + OSM conservando atributos semánticos (`name`, `addr:street`,
+ *     `addr:housenumber`, `building`, `amenity`, `shop`, `leisure`, `public_transport`,
+ *     `historic`) y asigna a cada edificio su categoría de uso y su calle real más cercana.
+ *  4. Cuantiza coordenadas a 2 decimales (1 cm), elimina claves vacías y guarda
+ *     `public/navalcarnero.json`.
  *
  * Uso: node scripts/build-navalcarnero-data.mjs [--force]
  */
@@ -35,11 +38,11 @@ const OUT_FILE = path.resolve(ROOT_DIR, 'public/navalcarnero.json');
 
 const FORCE_REFRESH = process.argv.includes('--force');
 
-// Radio ampliado para cubrir todo el núcleo urbano de Navalcarnero, ensanches y zonas colindantes
-const MAP_RADIUS = 1600; // 3.2 km x 3.2 km centrado en 40.2877, -4.0135
-const CATASTRO_TILE_SIZE = 320; // 10 x 10 = 100 teselas de 320m x 320m
-const CATASTRO_CONCURRENCY = 3;
-const CATASTRO_PAUSE_MS = 180;
+// Cobertura total del casco urbano + La Dehesa, El Pinar, San Andrés, Arroyo de los Combos y polígonos
+const MAP_RADIUS = 2560; // 5.12 km x 5.12 km centrado en 40.2877, -4.0135
+const CATASTRO_TILE_SIZE = 320; // 16 x 16 = 256 teselas (reutiliza caché interior 10x10 de [-1600, 1600])
+const CATASTRO_CONCURRENCY = 4;
+const CATASTRO_PAUSE_MS = 120;
 
 const CATASTRO_WFS_URL =
   'http://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx?service=wfs&version=2&request=GetFeature&SRSname=EPSG::4326';
@@ -52,7 +55,7 @@ const OVERPASS_ENDPOINTS = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const round1 = (n) => Math.round(n * 10) / 10;
+const round2 = (n) => Math.round(n * 100) / 100;
 
 async function readCache(filename) {
   if (FORCE_REFRESH) return null;
@@ -100,7 +103,7 @@ function computePolyStats(poly) {
 }
 
 function roundPoly(poly) {
-  const rounded = poly.map((p) => ({ x: round1(p.x), z: round1(p.z) }));
+  const rounded = poly.map((p) => ({ x: round2(p.x), z: round2(p.z) }));
   return cleanPolygon(rounded);
 }
 
@@ -111,6 +114,25 @@ function bboxesOverlap(a, b, pad = 0) {
     a.maxZ + pad < b.minZ ||
     a.minZ - pad > b.maxZ
   );
+}
+
+function distSqPointToSegment(px, pz, ax, az, bx, bz) {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-8) {
+    const ex = px - ax;
+    const ez = pz - az;
+    return ex * ex + ez * ez;
+  }
+  let t = ((px - ax) * dx + (pz - az) * dz) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const projX = ax + t * dx;
+  const projZ = az + t * dz;
+  const ex = px - projX;
+  const ez = pz - projZ;
+  return ex * ex + ez * ez;
 }
 
 function buildSpatialIndex(items, cellSize = 40) {
@@ -158,6 +180,65 @@ function buildSpatialIndex(items, cellSize = 40) {
   };
 }
 
+/**
+ * Índice espacial de segmentos de calles con nombre para encontrar la calle exacta más cercana a (x, z).
+ */
+function buildNamedRoadSegmentIndex(roads, cellSize = 80) {
+  const segments = [];
+  for (const r of roads) {
+    if (!r.name || !r.points || r.points.length < 2) continue;
+    for (let i = 0; i < r.points.length - 1; i++) {
+      const a = r.points[i];
+      const b = r.points[i + 1];
+      segments.push({
+        ax: a.x,
+        az: a.z,
+        bx: b.x,
+        bz: b.z,
+        name: r.name,
+        highway: r.highway,
+        minX: Math.min(a.x, b.x),
+        maxX: Math.max(a.x, b.x),
+        minZ: Math.min(a.z, b.z),
+        maxZ: Math.max(a.z, b.z),
+      });
+    }
+  }
+  const idx = buildSpatialIndex(segments, cellSize);
+
+  return {
+    findNearest(x, z, maxDist = 260) {
+      for (const pad of [55, 130, maxDist]) {
+        const cands = idx.query(x, x, z, z, pad);
+        if (cands.length === 0) continue;
+        let bestDistSq = maxDist * maxDist;
+        let bestName = null;
+        for (const seg of cands) {
+          const dSq = distSqPointToSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestName = seg.name;
+          }
+        }
+        if (bestName && bestDistSq <= pad * pad) {
+          return bestName;
+        }
+      }
+      // Fallback global si está a más de maxDist pero dentro de un rango razonable (400m)
+      let bestDistSq = 400 * 400;
+      let bestName = null;
+      for (const seg of segments) {
+        const dSq = distSqPointToSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestName = seg.name;
+        }
+      }
+      return bestName;
+    },
+  };
+}
+
 // ============================================================================
 // 1. DESCARGA Y PARSEO DE CATASTRO INSPIRE WFS
 // ============================================================================
@@ -170,7 +251,7 @@ function parsePosListToLocal(posListText) {
     const lon = nums[i + 1];
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
     const p = latLonToLocal(lat, lon);
-    pts.push({ x: round1(p.x), z: round1(p.z) });
+    pts.push({ x: round2(p.x), z: round2(p.z) });
   }
   return cleanPolygon(pts);
 }
@@ -188,14 +269,14 @@ function extractGmlPolygons(block) {
     const extMatch = patch.match(/<gml:exterior>[\s\S]*?<gml:posList[^>]*>([\s\S]*?)<\/gml:posList>[\s\S]*?<\/gml:exterior>/);
     if (!extMatch) continue;
     const outer = parsePosListToLocal(extMatch[1]);
-    if (outer.length < 3 || Math.abs(signedAreaXZ(outer)) < 1.0) continue;
+    if (outer.length < 3 || Math.abs(signedAreaXZ(outer)) < 0.25) continue;
 
     const holes = [];
     const intRegex = /<gml:interior>[\s\S]*?<gml:posList[^>]*>([\s\S]*?)<\/gml:posList>[\s\S]*?<\/gml:interior>/g;
     let im;
     while ((im = intRegex.exec(patch)) !== null) {
       const hole = parsePosListToLocal(im[1]);
-      if (hole.length >= 3 && Math.abs(signedAreaXZ(hole)) >= 0.8) {
+      if (hole.length >= 3 && Math.abs(signedAreaXZ(hole)) >= 0.25) {
         holes.push(hole);
       }
     }
@@ -253,10 +334,16 @@ function parseCatastroFeatures(xml, kind) {
   return results;
 }
 
-async function fetchCatastroTileXml(typeName, minX, maxX, minZ, maxZ, cacheKey, maxRetries = 4) {
+async function fetchCatastroTileXml(typeName, minX, maxX, minZ, maxZ, cacheKey, maxRetries = 2, legacyCacheKey = null) {
   const cached = await readCache(cacheKey);
   if (cached !== null) {
     return { xml: cached, fromCache: true };
+  }
+  if (legacyCacheKey) {
+    const legacyCached = await readCache(legacyCacheKey);
+    if (legacyCached !== null) {
+      return { xml: legacyCached, fromCache: true };
+    }
   }
 
   // +Z = Sur, -Z = Norte
@@ -269,8 +356,8 @@ async function fetchCatastroTileXml(typeName, minX, maxX, minZ, maxZ, cacheKey, 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const res = await fetch(url, {
-        headers: { 'User-Agent': 'GTA-Navalcarnero-Builder/2.0 (Educational)' },
-        signal: AbortSignal.timeout(30000),
+        headers: { 'User-Agent': 'GTA-Navalcarnero-Builder/3.0 (Educational)' },
+        signal: AbortSignal.timeout(22000),
       });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} ${res.statusText}`);
@@ -288,7 +375,7 @@ async function fetchCatastroTileXml(typeName, minX, maxX, minZ, maxZ, cacheKey, 
     } catch (err) {
       lastErr = err;
       if (attempt < maxRetries) {
-        const backoff = 700 * Math.pow(2, attempt) + Math.random() * 300;
+        const backoff = 600 * Math.pow(2, attempt) + Math.random() * 200;
         await sleep(backoff);
       }
     }
@@ -308,11 +395,28 @@ async function downloadCatastroLayer(typeName, shortName) {
       const maxX = Math.min(half, minX + CATASTRO_TILE_SIZE);
       const minZ = -half + gz * CATASTRO_TILE_SIZE;
       const maxZ = Math.min(half, minZ + CATASTRO_TILE_SIZE);
-      tiles.push({ gx, gz, minX, maxX, minZ, maxZ, depth: 0, label: `${gx}_${gz}` });
+      // Compatibilidad exacta con la caché 10x10 de [-1600, 1600] (offset de 3 teselas)
+      const legacyGx = gx - 3;
+      const legacyGz = gz - 3;
+      const legacyLabel =
+        legacyGx >= 0 && legacyGx < 10 && legacyGz >= 0 && legacyGz < 10
+          ? `${legacyGx}_${legacyGz}`
+          : null;
+      tiles.push({
+        gx,
+        gz,
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+        depth: 0,
+        label: `${minX}_${minZ}_${maxX}_${maxZ}`,
+        legacyLabel,
+      });
     }
   }
 
-  console.log(`\n[Catastro WFS] Descargando ${typeName} en ${tiles.length} teselas (${CATASTRO_TILE_SIZE}m x ${CATASTRO_TILE_SIZE}m)...`);
+  console.log(`\n[Catastro WFS] Descargando ${typeName} en ${tiles.length} teselas (${CATASTRO_TILE_SIZE}m x ${CATASTRO_TILE_SIZE}m, radio ${MAP_RADIUS}m)...`);
 
   const dedup = new Map();
   let okCount = 0;
@@ -321,7 +425,28 @@ async function downloadCatastroLayer(typeName, shortName) {
   let cursor = 0;
 
   async function processTile(tile) {
-    const cacheKey = `catastro_${shortName}_${tile.label}.xml`;
+    const cacheKey = `catastro_v3_${shortName}_${tile.label}.xml`;
+    const legacyCacheKey = tile.legacyLabel ? `catastro_${shortName}_${tile.legacyLabel}.xml` : null;
+
+    // Si la caché legacy ya fue subdividida en 4 sub-teselas (_nw/_ne/_sw/_se), leerlas directamente
+    if (tile.legacyLabel && tile.depth === 0) {
+      const nwLegacy = await readCache(`catastro_${shortName}_${tile.legacyLabel}_nw.xml`);
+      if (nwLegacy !== null) {
+        const midX = (tile.minX + tile.maxX) * 0.5;
+        const midZ = (tile.minZ + tile.maxZ) * 0.5;
+        const subs = [
+          { minX: tile.minX, maxX: midX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_nw`, legacyLabel: `${tile.legacyLabel}_nw` },
+          { minX: midX, maxX: tile.maxX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_ne`, legacyLabel: `${tile.legacyLabel}_ne` },
+          { minX: tile.minX, maxX: midX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_sw`, legacyLabel: `${tile.legacyLabel}_sw` },
+          { minX: midX, maxX: tile.maxX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_se`, legacyLabel: `${tile.legacyLabel}_se` },
+        ];
+        for (const s of subs) {
+          await processTile({ ...s, depth: tile.depth + 1 });
+        }
+        return;
+      }
+    }
+
     try {
       const { xml, fromCache } = await fetchCatastroTileXml(
         typeName,
@@ -329,22 +454,24 @@ async function downloadCatastroLayer(typeName, shortName) {
         tile.maxX,
         tile.minZ,
         tile.maxZ,
-        cacheKey
+        cacheKey,
+        2,
+        legacyCacheKey
       );
       if (fromCache) cacheHits++;
       else await sleep(CATASTRO_PAUSE_MS);
 
       const feats = parseCatastroFeatures(xml, shortName);
 
-      // Si una tesela devuelve >= 2200 features, subdividir 2x2 para evitar truncado silencioso del WFS
-      if (feats.length >= 2200 && tile.depth < 2) {
+      // Si una tesela devuelve >= 2000 features, subdividir 2x2 para evitar truncado silencioso del WFS
+      if (feats.length >= 2000 && tile.depth < 2) {
         const midX = (tile.minX + tile.maxX) * 0.5;
         const midZ = (tile.minZ + tile.maxZ) * 0.5;
         const subs = [
-          { minX: tile.minX, maxX: midX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_nw` },
-          { minX: midX, maxX: tile.maxX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_ne` },
-          { minX: tile.minX, maxX: midX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_sw` },
-          { minX: midX, maxX: tile.maxX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_se` },
+          { minX: tile.minX, maxX: midX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_nw`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_nw` : null },
+          { minX: midX, maxX: tile.maxX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_ne`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_ne` : null },
+          { minX: tile.minX, maxX: midX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_sw`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_sw` : null },
+          { minX: midX, maxX: tile.maxX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_se`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_se` : null },
         ];
         for (const s of subs) {
           await processTile({ ...s, depth: tile.depth + 1 });
@@ -359,15 +486,14 @@ async function downloadCatastroLayer(typeName, shortName) {
       }
       okCount++;
     } catch (err) {
-      // Si falla una tesela grande, intentar subdividir en 4 sub-teselas antes de darla por perdida
       if (tile.depth < 1) {
         const midX = (tile.minX + tile.maxX) * 0.5;
         const midZ = (tile.minZ + tile.maxZ) * 0.5;
         const subs = [
-          { minX: tile.minX, maxX: midX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_nw` },
-          { minX: midX, maxX: tile.maxX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_ne` },
-          { minX: tile.minX, maxX: midX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_sw` },
-          { minX: midX, maxX: tile.maxX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_se` },
+          { minX: tile.minX, maxX: midX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_nw`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_nw` : null },
+          { minX: midX, maxX: tile.maxX, minZ: tile.minZ, maxZ: midZ, label: `${tile.label}_ne`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_ne` : null },
+          { minX: tile.minX, maxX: midX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_sw`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_sw` : null },
+          { minX: midX, maxX: tile.maxX, minZ: midZ, maxZ: tile.maxZ, label: `${tile.label}_se`, legacyLabel: tile.legacyLabel ? `${tile.legacyLabel}_se` : null },
         ];
         for (const s of subs) {
           await processTile({ ...s, depth: tile.depth + 1 });
@@ -383,7 +509,7 @@ async function downloadCatastroLayer(typeName, shortName) {
       const idx = cursor++;
       await processTile(tiles[idx]);
       const done = idx + 1;
-      if (done % 15 === 0 || done === tiles.length) {
+      if (done % 24 === 0 || done === tiles.length) {
         console.log(
           `  [${shortName}] Progreso: ${done}/${tiles.length} teselas | únicas=${dedup.size} | caché=${cacheHits} | fallos=${failedTiles.length}`
         );
@@ -403,29 +529,25 @@ async function downloadCatastroLayer(typeName, shortName) {
 }
 
 // ============================================================================
-// 2. DESCARGA Y PARSEO DE OVERPASS (OSM COMPLETO: WAY + RELATION + POIs)
+// 2. DESCARGA Y PARSEO DE OVERPASS (OSM COMPLETO: WAY + RELATION + POIs + CALLES)
 // ============================================================================
 
 function buildTileOverpassQuery(south, west, north, east) {
   const bbox = `${south.toFixed(6)},${west.toFixed(6)},${north.toFixed(6)},${east.toFixed(6)}`;
   return `
-[out:json][timeout:60];
+[out:json][timeout:65];
 (
   way["building"](${bbox});
   relation["building"](${bbox});
-  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|pedestrian|footway|track|path|cycleway)$"](${bbox});
-  way["leisure"~"^(park|garden|playground|pitch|recreation_ground|stadium)$"](${bbox});
-  relation["leisure"~"^(park|garden|playground|pitch|recreation_ground|stadium)$"](${bbox});
+  way["highway"](${bbox});
+  way["leisure"~"^(park|garden|playground|pitch|recreation_ground|stadium|sports_centre)$"](${bbox});
+  relation["leisure"~"^(park|garden|playground|pitch|recreation_ground|stadium|sports_centre)$"](${bbox});
   way["landuse"~"^(grass|meadow|recreation_ground|village_green|forest|orchard|cemetery)$"](${bbox});
   relation["landuse"~"^(grass|meadow|recreation_ground|village_green|forest|orchard|cemetery)$"](${bbox});
   way["place"="square"](${bbox});
   relation["place"="square"](${bbox});
-  way["highway"="pedestrian"]["area"="yes"](${bbox});
-  node["name"]["amenity"](${bbox});
-  node["name"]["historic"](${bbox});
-  node["name"]["tourism"](${bbox});
-  node["name"]["leisure"](${bbox});
-  node["name"]["place"](${bbox});
+  node["name"](${bbox});
+  node["addr:street"](${bbox});
 );
 out body;
 >;
@@ -449,10 +571,10 @@ async function fetchOverpassTile(south, west, north, east, cacheKey, maxRetries 
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          'User-Agent': 'GTA-Navalcarnero-Builder/2.0',
+          'User-Agent': 'GTA-Navalcarnero-Builder/3.0',
         },
         body: 'data=' + encodeURIComponent(query),
-        signal: AbortSignal.timeout(65000),
+        signal: AbortSignal.timeout(70000),
       });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} (${endpoint})`);
@@ -468,7 +590,7 @@ async function fetchOverpassTile(south, west, north, east, cacheKey, maxRetries 
       lastErr = err;
       console.warn(`    [Overpass] Intento ${attempt + 1} falló en ${endpoint}: ${err.message}`);
       if (attempt < maxRetries) {
-        await sleep(1500 * Math.pow(2, attempt));
+        await sleep(1600 * Math.pow(2, attempt));
       }
     }
   }
@@ -572,28 +694,60 @@ function parseOsmBuildingHeight(tags) {
   return null;
 }
 
-async function downloadOsmData() {
-  // Dividir en cuadrícula 2x2 de 1600m x 1600m para evitar timeouts de Overpass
-  const half = MAP_RADIUS;
-  const osmTiles = [
-    { label: 'nw', minX: -half, maxX: 0, minZ: -half, maxZ: 0 },
-    { label: 'ne', minX: 0, maxX: half, minZ: -half, maxZ: 0 },
-    { label: 'sw', minX: -half, maxX: 0, minZ: 0, maxZ: half },
-    { label: 'se', minX: 0, maxX: half, minZ: 0, maxZ: half },
-  ];
+function extractSemanticTags(tags = {}) {
+  return {
+    name: tags.name || null,
+    street: tags['addr:street'] || null,
+    housenumber: tags['addr:housenumber'] || null,
+    building: tags.building || null,
+    amenity: tags.amenity || null,
+    shop: tags.shop || null,
+    leisure: tags.leisure || null,
+    publicTransport: tags.public_transport || null,
+    historic: tags.historic || null,
+    tourism: tags.tourism || null,
+    healthcare: tags.healthcare || null,
+    office: tags.office || null,
+    religion: tags.religion || null,
+  };
+}
 
-  console.log(`\n[Overpass OSM] Descargando calles, plazas, edificios y POIs en ${osmTiles.length} cuadrantes...`);
+async function downloadOsmData() {
+  // Rejilla 3x3 de teselas de 1600m x 1600m cubriendo [-2400, 2400] en X y Z
+  const half = MAP_RADIUS;
+  const gridN = 3;
+  const step = (half * 2) / gridN;
+  const osmTiles = [];
+
+  for (let gx = 0; gx < gridN; gx++) {
+    for (let gz = 0; gz < gridN; gz++) {
+      const minX = Math.round(-half + gx * step);
+      const maxX = Math.round(-half + (gx + 1) * step);
+      const minZ = Math.round(-half + gz * step);
+      const maxZ = Math.round(-half + (gz + 1) * step);
+      osmTiles.push({
+        label: `${gx}_${gz}_${minX}_${minZ}_${maxX}_${maxZ}`,
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+      });
+    }
+  }
+
+  console.log(`\n[Overpass OSM] Descargando calles, plazas, edificios y POIs en ${osmTiles.length} teselas (3x3)...`);
 
   const nodes = new Map();
   const ways = new Map();
   const relations = new Map();
   const poiNodes = new Map();
+  const addrNodes = new Map();
   const failedTiles = [];
 
   for (const t of osmTiles) {
     const sw = localToLatLon(t.minX, t.maxZ);
     const ne = localToLatLon(t.maxX, t.minZ);
-    const cacheKey = `osm_v2_${t.label}.json`;
+    const cacheKey = `osm_v3_${t.label}.json`;
     try {
       const { data, fromCache } = await fetchOverpassTile(sw.lat, sw.lon, ne.lat, ne.lon, cacheKey);
       console.log(
@@ -602,10 +756,33 @@ async function downloadOsmData() {
       for (const el of data.elements || []) {
         if (el.type === 'node') {
           const loc = latLonToLocal(el.lat, el.lon);
-          const pt = { x: round1(loc.x), z: round1(loc.z) };
+          const pt = { x: round2(loc.x), z: round2(loc.z) };
           nodes.set(el.id, pt);
-          if (el.tags && el.tags.name) {
-            poiNodes.set(el.id, { id: el.id, x: pt.x, z: pt.z, tags: el.tags });
+          if (el.tags) {
+            if (
+              el.tags.name &&
+              (el.tags.amenity ||
+                el.tags.shop ||
+                el.tags.leisure ||
+                el.tags.public_transport ||
+                el.tags.historic ||
+                el.tags.tourism ||
+                el.tags.healthcare ||
+                el.tags.office ||
+                el.tags.building ||
+                el.tags.place)
+            ) {
+              poiNodes.set(el.id, { id: el.id, x: pt.x, z: pt.z, tags: el.tags });
+            }
+            if (el.tags['addr:street']) {
+              addrNodes.set(el.id, {
+                id: el.id,
+                x: pt.x,
+                z: pt.z,
+                street: el.tags['addr:street'],
+                housenumber: el.tags['addr:housenumber'] || null,
+              });
+            }
           }
         } else if (el.type === 'way') {
           if (!ways.has(el.id) || (el.tags && !ways.get(el.id).tags)) {
@@ -615,7 +792,7 @@ async function downloadOsmData() {
           relations.set(el.id, el);
         }
       }
-      if (!fromCache) await sleep(1200);
+      if (!fromCache) await sleep(1300);
     } catch (err) {
       console.error(`  [OSM ${t.label}] FALLO: ${err.message}`);
       failedTiles.push({ tile: t.label, error: err.message });
@@ -645,16 +822,17 @@ async function downloadOsmData() {
 
     const outerRings = stitchWaySegments(outerWays)
       .map((nids) => cleanPolygon(nids.map((id) => nodes.get(id)).filter(Boolean)))
-      .filter((p) => p.length >= 3 && Math.abs(signedAreaXZ(p)) >= 1.5);
+      .filter((p) => p.length >= 3 && Math.abs(signedAreaXZ(p)) >= 0.5);
 
     const innerRings = stitchWaySegments(innerWays)
       .map((nids) => cleanPolygon(nids.map((id) => nodes.get(id)).filter(Boolean)))
-      .filter((p) => p.length >= 3 && Math.abs(signedAreaXZ(p)) >= 0.8);
+      .filter((p) => p.length >= 3 && Math.abs(signedAreaXZ(p)) >= 0.25);
 
     if (outerRings.length === 0) continue;
 
     if (tags.building) {
       const hInfo = parseOsmBuildingHeight(tags);
+      const sem = extractSemanticTags(tags);
       for (let idx = 0; idx < outerRings.length; idx++) {
         const outer = outerRings[idx];
         const holes = innerRings.filter((hr) => pointInPolygon(hr[0].x, hr[0].z, outer));
@@ -667,10 +845,7 @@ async function downloadOsmData() {
           levels: hInfo ? hInfo.levels : null,
           heightSource: hInfo ? 'osm' : null,
           type: tags.building,
-          name: tags.name || null,
-          amenity: tags.amenity || null,
-          historic: tags.historic || null,
-          color: tags['building:colour'] || null,
+          ...sem,
         });
       }
       continue;
@@ -683,18 +858,19 @@ async function downloadOsmData() {
       for (let idx = 0; idx < outerRings.length; idx++) {
         const outer = outerRings[idx];
         const holes = innerRings.filter((hr) => pointInPolygon(hr[0].x, hr[0].z, outer));
-        areas.push({
+        const areaObj = {
           id: outerRings.length === 1 ? `r${rel.id}` : `r${rel.id}_${idx}`,
           polygon: outer,
-          ...(holes.length > 0 ? { holes } : {}),
           kind: isSquare ? 'square' : 'park',
-          name: tags.name || null,
-        });
+        };
+        if (holes.length > 0) areaObj.holes = holes;
+        if (tags.name) areaObj.name = tags.name;
+        areas.push(areaObj);
       }
     }
   }
 
-  // 2. Procesar ways (edificios, plazas/parques, calles)
+  // 2. Procesar ways (edificios, plazas/parques, TODAS las calles)
   for (const el of ways.values()) {
     const tags = el.tags || {};
     if (!el.nodes || el.nodes.length < 2) continue;
@@ -707,8 +883,9 @@ async function downloadOsmData() {
 
     if (tags.building && !relationMemberWayIds.has(el.id)) {
       const poly = cleanPolygon(pts);
-      if (poly.length >= 3 && Math.abs(signedAreaXZ(poly)) >= 1.5) {
+      if (poly.length >= 3 && Math.abs(signedAreaXZ(poly)) >= 0.5) {
         const hInfo = parseOsmBuildingHeight(tags);
+        const sem = extractSemanticTags(tags);
         osmBuildings.push({
           id: `osm_w${el.id}`,
           polygon: poly,
@@ -718,10 +895,7 @@ async function downloadOsmData() {
           levels: hInfo ? hInfo.levels : null,
           heightSource: hInfo ? 'osm' : null,
           type: tags.building,
-          name: tags.name || null,
-          amenity: tags.amenity || null,
-          historic: tags.historic || null,
-          color: tags['building:colour'] || null,
+          ...sem,
         });
       }
       continue;
@@ -732,31 +906,34 @@ async function downloadOsmData() {
     const isGreen = Boolean(tags.leisure) || Boolean(tags.landuse);
     if ((isSquare || isGreen) && pts.length >= 3) {
       const poly = cleanPolygon(pts);
-      if (poly.length >= 3 && Math.abs(signedAreaXZ(poly)) >= 2.0) {
-        areas.push({
+      if (poly.length >= 3 && Math.abs(signedAreaXZ(poly)) >= 1.5) {
+        const areaObj = {
           id: el.id,
           polygon: poly,
           kind: isSquare ? 'square' : 'park',
-          name: tags.name || null,
-        });
+        };
+        if (tags.name) areaObj.name = tags.name;
+        areas.push(areaObj);
       }
-      if (isSquare) continue;
+      if (isSquare && !tags.highway) continue;
     }
 
     if (tags.highway) {
-      roads.push({
+      const roadObj = {
         id: el.id,
         points: pts,
         highway: tags.highway,
         width: getRoadWidth(tags.highway, tags),
-        name: tags.name || null,
-        oneway: tags.oneway === 'yes',
-      });
+      };
+      if (tags.name) roadObj.name = tags.name;
+      if (tags.oneway === 'yes') roadObj.oneway = true;
+      if (tags.junction === 'roundabout') roadObj.roundabout = true;
+      roads.push(roadObj);
     }
   }
 
   console.log(
-    `[Overpass OSM] Procesado: ${osmBuildings.length} edificios OSM (ways+relations), ${roads.length} tramos de calle, ${areas.length} plazas/parques, ${poiNodes.size} POIs.`
+    `[Overpass OSM] Procesado: ${osmBuildings.length} edificios OSM (ways+relations), ${roads.length} tramos de calle, ${areas.length} plazas/parques, ${poiNodes.size} POIs, ${addrNodes.size} direcciones.`
   );
 
   return {
@@ -764,12 +941,13 @@ async function downloadOsmData() {
     roads,
     areas,
     pois: Array.from(poiNodes.values()),
+    addrNodes: Array.from(addrNodes.values()),
     failedTiles,
   };
 }
 
 // ============================================================================
-// 3. FUSIÓN CATASTRO + OSM Y CÁLCULO DE ALTURAS
+// 3. CLASIFICACIÓN SEMÁNTICA, FUSIÓN CATASTRO + OSM Y ALTURAS
 // ============================================================================
 
 function mapCatastroUseToType(currentUse) {
@@ -786,12 +964,153 @@ function mapCatastroUseToType(currentUse) {
 
 function mapPoiToBuildingType(tags) {
   if (!tags) return null;
-  if (tags.amenity === 'place_of_worship') return 'church';
+  if (tags.amenity === 'place_of_worship' || tags.religion) return 'church';
+  if (tags.historic || tags.tourism === 'museum') return 'historic';
   if (tags.amenity === 'townhall') return 'public';
   if (tags.amenity === 'school' || tags.amenity === 'college' || tags.amenity === 'kindergarten') return 'school';
-  if (tags.amenity === 'theatre' || tags.amenity === 'cinema' || tags.tourism === 'museum') return 'public';
-  if (tags.leisure === 'stadium' || tags.leisure === 'sports_centre') return 'stadium';
+  if (tags.amenity === 'hospital' || tags.amenity === 'clinic' || tags.amenity === 'doctors' || tags.healthcare) return 'hospital';
+  if (tags.amenity === 'police' || tags.amenity === 'fire_station' || tags.amenity === 'library' || tags.amenity === 'community_centre' || tags.amenity === 'post_office' || tags.amenity === 'theatre' || tags.amenity === 'cinema' || tags.public_transport) return 'public';
+  if (tags.shop || tags.amenity === 'restaurant' || tags.amenity === 'cafe' || tags.amenity === 'bar' || tags.amenity === 'bank' || tags.amenity === 'pharmacy' || tags.amenity === 'fuel' || tags.office) return 'commercial';
+  if (tags.leisure === 'stadium' || tags.leisure === 'sports_centre') return 'sports';
   return null;
+}
+
+/**
+ * Clasifica cada edificio en una de las 5 categorías visuales limpias:
+ *  - 'religious': religiosos / históricos / culturales
+ *  - 'public': públicos / institucionales / deportivos / transporte
+ *  - 'commercial': comerciales / supermercados / tiendas / hostelería / oficinas
+ *  - 'industrial': industriales / naves / almacenes / garajes
+ *  - 'residential': residencial / viviendas (por defecto)
+ */
+function classifyCategory({ type, amenity, shop, leisure, historic, tourism, healthcare, publicTransport, office, religion, name }) {
+  const t = String(type || '').toLowerCase();
+  const nm = String(name || '').toLowerCase();
+
+  if (
+    t === 'church' ||
+    t === 'cathedral' ||
+    t === 'chapel' ||
+    t === 'religious' ||
+    t === 'historic' ||
+    amenity === 'place_of_worship' ||
+    Boolean(religion) ||
+    Boolean(historic) ||
+    tourism === 'museum' ||
+    /iglesia|ermita|parroquia|museo|teatro|centro cultural|plaza de toros/i.test(nm)
+  ) {
+    return 'religious';
+  }
+
+  if (
+    t === 'public' ||
+    t === 'civic' ||
+    t === 'school' ||
+    t === 'university' ||
+    t === 'kindergarten' ||
+    t === 'hospital' ||
+    t === 'government' ||
+    t === 'stadium' ||
+    t === 'sports' ||
+    t === 'train_station' ||
+    t === 'transportation' ||
+    amenity === 'townhall' ||
+    amenity === 'school' ||
+    amenity === 'college' ||
+    amenity === 'kindergarten' ||
+    amenity === 'hospital' ||
+    amenity === 'clinic' ||
+    amenity === 'doctors' ||
+    amenity === 'police' ||
+    amenity === 'fire_station' ||
+    amenity === 'library' ||
+    amenity === 'community_centre' ||
+    amenity === 'public_building' ||
+    amenity === 'post_office' ||
+    amenity === 'courthouse' ||
+    amenity === 'social_facility' ||
+    Boolean(healthcare) ||
+    Boolean(publicTransport) ||
+    leisure === 'sports_centre' ||
+    leisure === 'stadium' ||
+    /ayuntamiento|colegio|ceip|ies |instituto|escuela|guarder|centro de salud|hospital|biblioteca|polic[ií]a|guardia civil|polideportivo|pabell[oó]n|estaci[oó]n|juzgado/i.test(nm)
+  ) {
+    return 'public';
+  }
+
+  if (
+    t === 'commercial' ||
+    t === 'retail' ||
+    t === 'supermarket' ||
+    t === 'shop' ||
+    t === 'office' ||
+    t === 'hotel' ||
+    Boolean(shop) ||
+    Boolean(office) ||
+    amenity === 'restaurant' ||
+    amenity === 'cafe' ||
+    amenity === 'bar' ||
+    amenity === 'pub' ||
+    amenity === 'fast_food' ||
+    amenity === 'bank' ||
+    amenity === 'pharmacy' ||
+    amenity === 'fuel' ||
+    amenity === 'marketplace' ||
+    tourism === 'hotel' ||
+    /mercadona|lidl|aldi|carrefour|dia |ahorramas|supermercado|farmacia|restaurante|hotel|centro comercial|banco|caixa|santander|bbva/i.test(nm)
+  ) {
+    return 'commercial';
+  }
+
+  if (
+    t === 'industrial' ||
+    t === 'warehouse' ||
+    t === 'factory' ||
+    t === 'manufacture' ||
+    t === 'storage_tank' ||
+    t === 'service' ||
+    t === 'garage' ||
+    t === 'garages' ||
+    t === 'shed' ||
+    t === 'barn' ||
+    t === 'farm_auxiliary'
+  ) {
+    return 'industrial';
+  }
+
+  return 'residential';
+}
+
+function resolveUseLabel(sem, category) {
+  if (sem.amenity === 'place_of_worship' || sem.type === 'church') return 'Iglesia / Culto';
+  if (sem.historic) return 'Edificio histórico';
+  if (sem.tourism === 'museum') return 'Museo';
+  if (sem.amenity === 'townhall') return 'Ayuntamiento';
+  if (sem.amenity === 'school' || sem.type === 'school') return 'Centro educativo';
+  if (sem.amenity === 'kindergarten') return 'Escuela infantil';
+  if (sem.amenity === 'hospital' || sem.amenity === 'clinic' || sem.healthcare) return 'Centro sanitario';
+  if (sem.amenity === 'police') return 'Policía';
+  if (sem.amenity === 'library') return 'Biblioteca';
+  if (sem.amenity === 'pharmacy') return 'Farmacia';
+  if (sem.amenity === 'restaurant' || sem.amenity === 'cafe' || sem.amenity === 'bar') return 'Hostelería';
+  if (sem.amenity === 'bank') return 'Banco';
+  if (sem.shop === 'supermarket') return 'Supermercado';
+  if (sem.shop) return 'Comercio';
+  if (sem.leisure === 'sports_centre' || sem.leisure === 'stadium') return 'Instalación deportiva';
+  if (sem.publicTransport) return 'Transporte público';
+
+  switch (category) {
+    case 'public':
+      return 'Edificio público';
+    case 'commercial':
+      return 'Comercial';
+    case 'industrial':
+      return 'Industrial / Nave';
+    case 'religious':
+      return 'Histórico / Cultural';
+    default:
+      return 'Residencial';
+  }
 }
 
 function computeHeightFromLevels(levels, bType, officialHeight) {
@@ -806,7 +1125,6 @@ function computeHeightFromLevels(levels, bType, officialHeight) {
     const h = clampedLevels === 1 ? 5.6 : clampedLevels * 3.8;
     return { height: Number(Math.min(28, h).toFixed(2)), levels: clampedLevels };
   }
-  // Escala realista española: levels * 3.2 con límites sensatos (3.4m mínimo para 1 planta)
   const h = Math.max(3.4, Math.min(58, clampedLevels * 3.2));
   return { height: Number(h.toFixed(2)), levels: clampedLevels };
 }
@@ -848,7 +1166,7 @@ function detectLandmarks(buildings, areas, pois) {
   const plazaCenter = plazaArea
     ? (() => {
         const s = computePolyStats(plazaArea.polygon);
-        return { x: round1(s.cx), z: round1(s.cz) };
+        return { x: round2(s.cx), z: round2(s.cz) };
       })()
     : { x: -65.9, z: 9.4 };
 
@@ -881,8 +1199,8 @@ function detectLandmarks(buildings, areas, pois) {
       id: 'iglesia-asuncion',
       name: 'Iglesia de Ntra. Sra. de la Asunción',
       subtitle: 'Torre campanario y nave del s. XVI',
-      x: round1(church.s.cx),
-      z: round1(church.s.cz),
+      x: round2(church.s.cx),
+      z: round2(church.s.cz),
       radius: 45,
       buildingId: church.b.id,
     });
@@ -906,8 +1224,8 @@ function detectLandmarks(buildings, areas, pois) {
       id: 'ayuntamiento',
       name: 'Ayuntamiento de Navalcarnero',
       subtitle: 'Casa Consistorial',
-      x: round1(s.cx),
-      z: round1(s.cz),
+      x: round2(s.cx),
+      z: round2(s.cz),
       radius: 46,
       buildingId: ayto.id,
     });
@@ -935,8 +1253,8 @@ function detectLandmarks(buildings, areas, pois) {
       id: 'plaza-toros',
       name: 'Plaza de Toros Félix Colomo',
       subtitle: 'Coso taurino de Navalcarnero',
-      x: round1(s.cx),
-      z: round1(s.cz),
+      x: round2(s.cx),
+      z: round2(s.cz),
       radius: 68,
       buildingId: bullring.id,
     });
@@ -952,7 +1270,7 @@ function detectLandmarks(buildings, areas, pois) {
     });
   }
 
-  // 5. Otros hitos relevantes detectados en OSM (Museos, Teatro, Ermitas, Polideportivos)
+  // 5. Otros hitos relevantes detectados en OSM
   const extraPatterns = [
     { id: 'museo-vino', re: /museo del vino/i, subtitle: 'Museo del Vino de Navalcarnero' },
     { id: 'teatro-centro', re: /teatro.*centro|centro.*cultur/i, subtitle: 'Teatro y Centro Cultural' },
@@ -968,8 +1286,8 @@ function detectLandmarks(buildings, areas, pois) {
         id: pat.id,
         name: bMatch.name,
         subtitle: pat.subtitle,
-        x: round1(s.cx),
-        z: round1(s.cz),
+        x: round2(s.cx),
+        z: round2(s.cz),
         radius: 35,
         buildingId: bMatch.id,
       });
@@ -981,8 +1299,8 @@ function detectLandmarks(buildings, areas, pois) {
         id: pat.id,
         name: poiMatch.tags.name,
         subtitle: pat.subtitle,
-        x: round1(poiMatch.x),
-        z: round1(poiMatch.z),
+        x: round2(poiMatch.x),
+        z: round2(poiMatch.z),
         radius: 35,
         buildingId: null,
       });
@@ -998,14 +1316,14 @@ async function main() {
 
   console.log('======================================================');
   console.log('  CONSTRUCTOR DE MAPA EXHAUSTIVO: NAVALCARNERO');
-  console.log(`  Centro: ${MAP_CENTER.lat}, ${MAP_CENTER.lon} | Radio: ${MAP_RADIUS}m`);
+  console.log(`  Centro: ${MAP_CENTER.lat}, ${MAP_CENTER.lon} | Radio: ${MAP_RADIUS}m (${((MAP_RADIUS * 2) / 1000).toFixed(2)}km x ${((MAP_RADIUS * 2) / 1000).toFixed(2)}km)`);
   console.log('======================================================');
 
   // 1. Descargar Catastro WFS (Building + BuildingPart)
   const catBuildingsRes = await downloadCatastroLayer('bu:Building', 'building');
   const catPartsRes = await downloadCatastroLayer('bu:BuildingPart', 'part');
 
-  // 2. Descargar Overpass OSM (calles, plazas, edificios, POIs)
+  // 2. Descargar Overpass OSM (calles completas, plazas, edificios, POIs, direcciones)
   const osmRes = await downloadOsmData();
 
   // Mapear metadatos de bu:Building por refcat
@@ -1014,7 +1332,7 @@ async function main() {
     buildingMetaByRefcat.set(b.refcat, b);
   }
 
-  // Detectar plazaCenter preliminar para heurísticas
+  // Detectar plazaCenter preliminar
   const plazaArea = osmRes.areas.find((a) => a.name && /plaza de segovia/i.test(a.name));
   const plazaCenter = plazaArea
     ? (() => {
@@ -1023,11 +1341,10 @@ async function main() {
       })()
     : { x: -65.9, z: 9.4 };
 
-  // Construir índice espacial de edificios OSM y POIs para enriquecer Catastro
+  // Índices espaciales para fusión semántica y asignación de calles
   const osmBuildingIndex = buildSpatialIndex(osmRes.osmBuildings, 45);
   const matchedOsmIds = new Set();
 
-  // Índice espacial de POIs
   const poiIndex = buildSpatialIndex(
     osmRes.pois.map((p) => ({
       ...p,
@@ -1035,6 +1352,148 @@ async function main() {
     })),
     40
   );
+
+  const addrIndex = buildSpatialIndex(
+    osmRes.addrNodes.map((a) => ({
+      ...a,
+      stats: { minX: a.x - 1, maxX: a.x + 1, minZ: a.z - 1, maxZ: a.z + 1 },
+    })),
+    40
+  );
+
+  const namedRoadIndex = buildNamedRoadSegmentIndex(osmRes.roads, 80);
+
+  function buildBuildingEntry({
+    id,
+    poly,
+    holes,
+    stats,
+    height,
+    levels,
+    heightSource,
+    source,
+    baseType,
+    matchedOsm,
+    poiTags,
+    addrMatch,
+  }) {
+    const poiType = mapPoiToBuildingType(poiTags);
+    const bType =
+      (matchedOsm?.type && matchedOsm.type !== 'yes' ? matchedOsm.type : null) ||
+      poiType ||
+      baseType ||
+      'yes';
+
+    const sem = {
+      type: bType,
+      name: matchedOsm?.name || poiTags?.name || null,
+      amenity: matchedOsm?.amenity || poiTags?.amenity || null,
+      shop: matchedOsm?.shop || poiTags?.shop || null,
+      leisure: matchedOsm?.leisure || poiTags?.leisure || null,
+      historic: matchedOsm?.historic || poiTags?.historic || null,
+      tourism: matchedOsm?.tourism || poiTags?.tourism || null,
+      healthcare: matchedOsm?.healthcare || poiTags?.healthcare || null,
+      publicTransport: matchedOsm?.publicTransport || poiTags?.public_transport || null,
+      office: matchedOsm?.office || poiTags?.office || null,
+      religion: matchedOsm?.religion || poiTags?.religion || null,
+    };
+
+    const category = classifyCategory(sem);
+    const useLabel = resolveUseLabel(sem, category);
+
+    // Asignar dirección/calle real: primero addr:street de OSM, si no el tramo highway con nombre más próximo
+    let street = matchedOsm?.street || poiTags?.['addr:street'] || addrMatch?.street || null;
+    let housenumber =
+      matchedOsm?.housenumber || poiTags?.['addr:housenumber'] || addrMatch?.housenumber || null;
+
+    if (!street) {
+      street = namedRoadIndex.findNearest(stats.cx, stats.cz, 260);
+    }
+
+    const entry = {
+      id,
+      polygon: poly,
+      height,
+      levels,
+      heightSource,
+      source,
+      category,
+    };
+    if (bType && bType !== 'yes') entry.type = bType;
+    if (useLabel && useLabel !== 'Residencial') entry.use = useLabel;
+    if (holes.length > 0) entry.holes = holes;
+    if (sem.name) entry.name = sem.name;
+    if (street) entry.street = housenumber ? `${street}, ${housenumber}` : street;
+
+    return entry;
+  }
+
+  const usedPoiIds = new Set();
+
+  function distToBbox(px, pz, s) {
+    const dx = px < s.minX ? s.minX - px : px > s.maxX ? px - s.maxX : 0;
+    const dz = pz < s.minZ ? s.minZ - pz : pz > s.maxZ ? pz - s.maxZ : 0;
+    return Math.hypot(dx, dz);
+  }
+
+  function findOsmAndPoiMatches(poly, stats) {
+    const osmCands = osmBuildingIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 2);
+    let matchedOsm = null;
+    for (const ob of osmCands) {
+      if (!bboxesOverlap(stats, ob.stats, 0)) continue;
+      if (
+        pointInPolygon(stats.cx, stats.cz, ob.polygon) ||
+        pointInPolygon(ob.stats.cx, ob.stats.cz, poly)
+      ) {
+        matchedOsm = ob;
+        matchedOsmIds.add(ob.id);
+        if (ob.name) break;
+      }
+    }
+
+    let poiTags = null;
+    const poiCands = poiIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 6);
+    // 1. Priorizar POI estrictamente contenido dentro de la huella del edificio
+    for (const poi of poiCands) {
+      if (pointInPolygon(poi.x, poi.z, poly)) {
+        poiTags = poi.tags;
+        usedPoiIds.add(poi.id);
+        break;
+      }
+    }
+    // 2. Si no hay POI dentro ni nombre OSM, comprobar POI pegado a la fachada/puerta (<= 5m)
+    if (!poiTags && !matchedOsm?.name) {
+      let bestPoi = null;
+      let bestD = 5.0;
+      for (const poi of poiCands) {
+        if (usedPoiIds.has(poi.id)) continue;
+        // Ignorar paradas de autobús / plazas / barrios que no son edificios
+        if (poi.tags?.place || poi.tags?.highway === 'bus_stop') continue;
+        const d = distToBbox(poi.x, poi.z, stats);
+        if (d < bestD) {
+          bestD = d;
+          bestPoi = poi;
+        }
+      }
+      if (bestPoi) {
+        poiTags = bestPoi.tags;
+        usedPoiIds.add(bestPoi.id);
+      }
+    }
+
+    let addrMatch = null;
+    if (!matchedOsm?.street && !poiTags?.['addr:street']) {
+      const addrCands = addrIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 3);
+      for (const an of addrCands) {
+        if (pointInPolygon(an.x, an.z, poly)) {
+          addrMatch = an;
+          break;
+        }
+      }
+    }
+
+    return { matchedOsm, poiTags, addrMatch };
+  }
 
   // 3. Convertir Catastro BuildingPart (con floorsAbove >= 1) en edificios 3D
   const finalBuildings = [];
@@ -1045,7 +1504,6 @@ async function main() {
   let skippedUndergroundParts = 0;
 
   for (const part of catPartsRes.features) {
-    // Saltar partes estrictamente bajo rasante (0 plantas sobre rasante)
     if (part.floorsAbove !== null && part.floorsAbove <= 0) {
       skippedUndergroundParts++;
       continue;
@@ -1060,51 +1518,19 @@ async function main() {
       const poly = roundPoly(outer);
       if (poly.length < 3) continue;
       const stats = computePolyStats(poly);
-      if (stats.area < 1.5) continue;
+      if (stats.area < 0.5) continue;
 
-      // Comprobar que esté dentro del área del mapa (+ margen)
-      if (Math.abs(stats.cx) > MAP_RADIUS + 80 || Math.abs(stats.cz) > MAP_RADIUS + 80) continue;
+      if (Math.abs(stats.cx) > MAP_RADIUS + 100 || Math.abs(stats.cz) > MAP_RADIUS + 100) continue;
 
       const cleanHoles = holes
         .map((h) => roundPoly(h))
-        .filter((h) => h.length >= 3 && Math.abs(signedAreaXZ(h)) >= 0.8);
+        .filter((h) => h.length >= 3 && Math.abs(signedAreaXZ(h)) >= 0.4);
 
-      // Enriquecer con OSM si hay solape
-      const osmCands = osmBuildingIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 2);
-      let matchedOsm = null;
-      for (const ob of osmCands) {
-        if (!bboxesOverlap(stats, ob.stats, 0)) continue;
-        if (
-          pointInPolygon(stats.cx, stats.cz, ob.polygon) ||
-          pointInPolygon(ob.stats.cx, ob.stats.cz, poly)
-        ) {
-          matchedOsm = ob;
-          matchedOsmIds.add(ob.id);
-          if (ob.name) break; // priorizar OSM con nombre
-        }
-      }
-
-      // Enriquecer con POIs contenidos
-      let poiName = null;
-      let poiType = null;
-      if (!matchedOsm?.name) {
-        const poiCands = poiIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 1);
-        for (const poi of poiCands) {
-          if (pointInPolygon(poi.x, poi.z, poly)) {
-            poiName = poi.tags.name;
-            poiType = mapPoiToBuildingType(poi.tags);
-            break;
-          }
-        }
-      }
-
+      const { matchedOsm, poiTags, addrMatch } = findOsmAndPoiMatches(poly, stats);
       const bType =
         (matchedOsm?.type && matchedOsm.type !== 'yes' ? matchedOsm.type : null) ||
-        poiType ||
+        mapPoiToBuildingType(poiTags) ||
         baseType;
-
-      const name = matchedOsm?.name || poiName || null;
-      const color = matchedOsm?.color || null;
 
       let height, levels, heightSource;
       if (part.floorsAbove && part.floorsAbove >= 1) {
@@ -1129,20 +1555,22 @@ async function main() {
           ? `cat_${part.localId}`
           : `cat_${part.localId}_p${pIdx}`;
 
-      const entry = {
-        id,
-        polygon: poly,
-        height,
-        levels,
-        heightSource,
-        source: 'catastro_part',
-        type: bType,
-      };
-      if (cleanHoles.length > 0) entry.holes = cleanHoles;
-      if (name) entry.name = name;
-      if (color) entry.color = color;
-
-      finalBuildings.push(entry);
+      finalBuildings.push(
+        buildBuildingEntry({
+          id,
+          poly,
+          holes: cleanHoles,
+          stats,
+          height,
+          levels,
+          heightSource,
+          source: 'catastro_part',
+          baseType,
+          matchedOsm,
+          poiTags,
+          addrMatch,
+        })
+      );
       catastroPartCount++;
     }
   }
@@ -1158,29 +1586,19 @@ async function main() {
       const poly = roundPoly(outer);
       if (poly.length < 3) continue;
       const stats = computePolyStats(poly);
-      if (stats.area < 2.0) continue;
-      if (Math.abs(stats.cx) > MAP_RADIUS + 80 || Math.abs(stats.cz) > MAP_RADIUS + 80) continue;
+      if (stats.area < 0.5) continue;
+      if (Math.abs(stats.cx) > MAP_RADIUS + 100 || Math.abs(stats.cz) > MAP_RADIUS + 100) continue;
 
       const cleanHoles = holes
         .map((h) => roundPoly(h))
-        .filter((h) => h.length >= 3 && Math.abs(signedAreaXZ(h)) >= 0.8);
+        .filter((h) => h.length >= 3 && Math.abs(signedAreaXZ(h)) >= 0.4);
 
-      const osmCands = osmBuildingIndex.query(stats.minX, stats.maxX, stats.minZ, stats.maxZ, 2);
-      let matchedOsm = null;
-      for (const ob of osmCands) {
-        if (!bboxesOverlap(stats, ob.stats, 0)) continue;
-        if (
-          pointInPolygon(stats.cx, stats.cz, ob.polygon) ||
-          pointInPolygon(ob.stats.cx, ob.stats.cz, poly)
-        ) {
-          matchedOsm = ob;
-          matchedOsmIds.add(ob.id);
-          if (ob.name) break;
-        }
-      }
-
+      const { matchedOsm, poiTags, addrMatch } = findOsmAndPoiMatches(poly, stats);
       const bType =
-        (matchedOsm?.type && matchedOsm.type !== 'yes' ? matchedOsm.type : null) || baseType;
+        (matchedOsm?.type && matchedOsm.type !== 'yes' ? matchedOsm.type : null) ||
+        mapPoiToBuildingType(poiTags) ||
+        baseType;
+
       const dist = Math.hypot(stats.cx - plazaCenter.x, stats.cz - plazaCenter.z);
       let height, levels, heightSource;
       if (b.floorsAbove && b.floorsAbove >= 1) {
@@ -1199,20 +1617,23 @@ async function main() {
         heightSource = 'default';
       }
 
-      const entry = {
-        id: b.polygons.length === 1 ? `catb_${b.localId}` : `catb_${b.localId}_p${pIdx}`,
-        polygon: poly,
-        height,
-        levels,
-        heightSource,
-        source: 'catastro_building',
-        type: bType,
-      };
-      if (cleanHoles.length > 0) entry.holes = cleanHoles;
-      if (matchedOsm?.name) entry.name = matchedOsm.name;
-      if (matchedOsm?.color) entry.color = matchedOsm.color;
-
-      finalBuildings.push(entry);
+      const id = b.polygons.length === 1 ? `catb_${b.localId}` : `catb_${b.localId}_p${pIdx}`;
+      finalBuildings.push(
+        buildBuildingEntry({
+          id,
+          poly,
+          holes: cleanHoles,
+          stats,
+          height,
+          levels,
+          heightSource,
+          source: 'catastro_building',
+          baseType,
+          matchedOsm,
+          poiTags,
+          addrMatch,
+        })
+      );
       catastroFallbackBuildingCount++;
     }
   }
@@ -1225,9 +1646,8 @@ async function main() {
 
   for (const ob of osmRes.osmBuildings) {
     if (matchedOsmIds.has(ob.id)) continue;
-    if (Math.abs(ob.stats.cx) > MAP_RADIUS + 80 || Math.abs(ob.stats.cz) > MAP_RADIUS + 80) continue;
+    if (Math.abs(ob.stats.cx) > MAP_RADIUS + 100 || Math.abs(ob.stats.cz) > MAP_RADIUS + 100) continue;
 
-    // Doble comprobación de solape espacial contra Catastro
     const near = catastroIndex.query(ob.stats.minX, ob.stats.maxX, ob.stats.minZ, ob.stats.maxZ, 0);
     let overlaps = false;
     for (const cb of near) {
@@ -1241,34 +1661,42 @@ async function main() {
     }
     if (overlaps) continue;
 
-    const dist = Math.hypot(ob.stats.cx - plazaCenter.x, ob.stats.cz - plazaCenter.z);
+    const poly = roundPoly(ob.polygon);
+    if (poly.length < 3) continue;
+    const stats = computePolyStats(poly);
+    if (stats.area < 0.5) continue;
+
+    const cleanHoles = (ob.holes || [])
+      .map((h) => roundPoly(h))
+      .filter((h) => h.length >= 3 && Math.abs(signedAreaXZ(h)) >= 0.4);
+
+    const dist = Math.hypot(stats.cx - plazaCenter.x, stats.cz - plazaCenter.z);
     let height = ob.height;
     let levels = ob.levels;
     let heightSource = ob.heightSource || 'default';
     if (!height) {
-      const fb = fallbackHeight(hashStringToInt(ob.id), ob.type, ob.stats.area, dist);
+      const fb = fallbackHeight(hashStringToInt(ob.id), ob.type, stats.area, dist);
       height = fb.height;
       levels = fb.levels;
       heightSource = 'default';
     }
 
-    const entry = {
-      id: ob.id,
-      polygon: roundPoly(ob.polygon),
-      height,
-      levels,
-      heightSource,
-      source: 'osm',
-      type: ob.type || 'yes',
-    };
-    if (ob.holes && ob.holes.length > 0) {
-      const cleanH = ob.holes.map((h) => roundPoly(h)).filter((h) => h.length >= 3);
-      if (cleanH.length > 0) entry.holes = cleanH;
-    }
-    if (ob.name) entry.name = ob.name;
-    if (ob.color) entry.color = ob.color;
-
-    finalBuildings.push(entry);
+    finalBuildings.push(
+      buildBuildingEntry({
+        id: ob.id,
+        poly,
+        holes: cleanHoles,
+        stats,
+        height,
+        levels,
+        heightSource,
+        source: 'osm',
+        baseType: ob.type || 'yes',
+        matchedOsm: ob,
+        poiTags: null,
+        addrMatch: null,
+      })
+    );
     osmOnlyBuildingCount++;
   }
 
@@ -1276,8 +1704,15 @@ async function main() {
   const { landmarks } = detectLandmarks(finalBuildings, osmRes.areas, osmRes.pois);
 
   const heightStats = { catastro: 0, osm: 0, default: 0 };
+  const categoryStats = {};
+  let namedBuildings = 0;
+  let streetAssignedBuildings = 0;
+
   for (const b of finalBuildings) {
     heightStats[b.heightSource] = (heightStats[b.heightSource] || 0) + 1;
+    categoryStats[b.category] = (categoryStats[b.category] || 0) + 1;
+    if (b.name) namedBuildings++;
+    if (b.street) streetAssignedBuildings++;
   }
 
   const output = {
@@ -1287,6 +1722,9 @@ async function main() {
       radius: MAP_RADIUS,
       generatedAt: new Date().toISOString(),
       sources: {
+        catastroRawBuildings: catBuildingsRes.features.length,
+        catastroRawParts: catPartsRes.features.length,
+        osmRawBuildings: osmRes.osmBuildings.length,
         catastroParts: catastroPartCount,
         catastroBuildingsFallback: catastroFallbackBuildingCount,
         osmOnly: osmOnlyBuildingCount,
@@ -1295,6 +1733,11 @@ async function main() {
         osmFailedTiles: osmRes.failedTiles.length,
       },
       heightStats,
+      categoryStats,
+      semanticStats: {
+        namedBuildings,
+        streetAssignedBuildings,
+      },
     },
     landmarks,
     buildings: finalBuildings,
@@ -1313,12 +1756,17 @@ async function main() {
   console.log('======================================================');
   console.log(`  Tiempo total:              ${elapsedSec} s`);
   console.log(`  Archivo generado:          public/navalcarnero.json (${mb} MB)`);
-  console.log(`  Total edificios:           ${finalBuildings.length}`);
+  console.log(`  Catastro bruto:            ${catBuildingsRes.features.length} Building, ${catPartsRes.features.length} BuildingPart`);
+  console.log(`  OSM bruto:                 ${osmRes.osmBuildings.length} edificios`);
+  console.log(`  Total edificios fusionados:${finalBuildings.length}`);
   console.log(`    - Catastro BuildingPart: ${catastroPartCount}`);
   console.log(`    - Catastro Building fb:  ${catastroFallbackBuildingCount}`);
   console.log(`    - Solo OSM:              ${osmOnlyBuildingCount}`);
   console.log(`    - Bajo rasante omitidas: ${skippedUndergroundParts}`);
   console.log(`  Alturas:                   ${JSON.stringify(heightStats)}`);
+  console.log(`  Categorías:                ${JSON.stringify(categoryStats)}`);
+  console.log(`  Con nombre propio:         ${namedBuildings} (${((namedBuildings / Math.max(1, finalBuildings.length)) * 100).toFixed(1)}%)`);
+  console.log(`  Con calle asignada:        ${streetAssignedBuildings} (${((streetAssignedBuildings / Math.max(1, finalBuildings.length)) * 100).toFixed(1)}%)`);
   console.log(`  Tramos de calle:           ${osmRes.roads.length}`);
   console.log(`  Plazas / Parques:          ${osmRes.areas.length}`);
   console.log(`  Monumentos registrados:    ${landmarks.map((l) => l.name).join(', ')}`);

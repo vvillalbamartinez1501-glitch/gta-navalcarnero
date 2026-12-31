@@ -184,12 +184,20 @@ export function createMapModal({
     octx.stroke();
   }
 
-  // 3. Edificios (con patios/huecos)
-  octx.fillStyle = '#252c38';
-  octx.strokeStyle = '#181d26';
+  // 3. Edificios diferenciados por categoría/uso (con patios/huecos)
+  const CATEGORY_MAP_COLORS = {
+    residential: '#2b3342',
+    public: '#285673',
+    commercial: '#734f26',
+    industrial: '#3b4757',
+    religious: '#753f2c',
+  };
+
+  octx.strokeStyle = '#141922';
   octx.lineWidth = 0.7;
   for (const b of mapData.buildings || []) {
     if (!b.polygon || b.polygon.length < 3) continue;
+    octx.fillStyle = CATEGORY_MAP_COLORS[b.category] || CATEGORY_MAP_COLORS.residential;
     octx.beginPath();
     octx.moveTo(toOffX(b.polygon[0].x), toOffY(b.polygon[0].z));
     for (let i = 1; i < b.polygon.length; i++) {
@@ -209,6 +217,90 @@ export function createMapModal({
     octx.fill('evenodd');
     octx.stroke();
   }
+
+  // --- Precomputar etiquetas limpias de avenidas/calles principales y edificios importantes ---
+  const streetLabelGroups = new Map();
+  for (const road of mapData.roads || []) {
+    if (!road.name || !road.points || road.points.length < 2) continue;
+    const hw = road.highway;
+    const tier =
+      hw === 'motorway' || hw === 'trunk' || hw === 'primary'
+        ? 3
+        : hw === 'secondary' || hw === 'tertiary'
+          ? 2
+          : /avenida|paseo|ronda|carretera|plaza|glorieta/i.test(road.name)
+            ? 2
+            : 1;
+
+    let segLen = 0;
+    for (let i = 0; i < road.points.length - 1; i++) {
+      segLen += Math.hypot(
+        road.points[i + 1].x - road.points[i].x,
+        road.points[i + 1].z - road.points[i].z
+      );
+    }
+    const midIdx = Math.floor(road.points.length / 2);
+    const midPt = road.points[midIdx];
+
+    const key = road.name.toLowerCase();
+    const prev = streetLabelGroups.get(key);
+    if (!prev) {
+      streetLabelGroups.set(key, {
+        name: road.name,
+        tier,
+        totalLen: segLen,
+        bestSegLen: segLen,
+        x: midPt.x,
+        z: midPt.z,
+      });
+    } else {
+      prev.totalLen += segLen;
+      if (tier > prev.tier) prev.tier = tier;
+      if (segLen > prev.bestSegLen) {
+        prev.bestSegLen = segLen;
+        prev.x = midPt.x;
+        prev.z = midPt.z;
+      }
+    }
+  }
+
+  const streetLabels = Array.from(streetLabelGroups.values()).sort(
+    (a, b) => b.tier - a.tier || b.totalLen - a.totalLen
+  );
+
+  const landmarkNamesLower = new Set(activeLandmarks.map((l) => String(l.name || '').toLowerCase()));
+  const importantBuildings = [];
+  const seenBuildingLabel = new Set();
+
+  for (const b of mapData.buildings || []) {
+    if (!b.name || !b.polygon || b.polygon.length < 3) continue;
+    const key = b.name.toLowerCase();
+    if (landmarkNamesLower.has(key) || seenBuildingLabel.has(key)) continue;
+    seenBuildingLabel.add(key);
+
+    let sx = 0, sz = 0;
+    for (const p of b.polygon) {
+      sx += p.x;
+      sz += p.z;
+    }
+    const prio =
+      b.category === 'religious'
+        ? 4
+        : b.category === 'public'
+          ? 3
+          : b.category === 'commercial'
+            ? 2
+            : 1;
+    importantBuildings.push({
+      name: b.name,
+      use: b.use || '',
+      category: b.category || 'residential',
+      priority: prio,
+      x: sx / b.polygon.length,
+      z: sz / b.polygon.length,
+    });
+  }
+  importantBuildings.sort((a, b) => b.priority - a.priority);
 
   // --- Estado de vista del mapa (pan y zoom en coordenadas del mundo) ---
   let isOpen = false;
@@ -371,14 +463,26 @@ export function createMapModal({
 
     if (wasSingleTap) {
       const world = screenToWorld(e.clientX, e.clientY);
-      // Comprobar si hizo clic cerca de un monumento para usar su nombre
+      const snapRadius = 28 / Math.max(0.5, pixelsPerMeter);
       let label = 'Destino marcado';
+      let snapped = false;
       for (const lm of activeLandmarks) {
-        if (Math.hypot(lm.x - world.x, lm.z - world.z) < 28 / Math.max(0.5, pixelsPerMeter)) {
+        if (Math.hypot(lm.x - world.x, lm.z - world.z) < snapRadius) {
           label = lm.name;
           world.x = lm.x;
           world.z = lm.z;
+          snapped = true;
           break;
+        }
+      }
+      if (!snapped) {
+        for (const ib of importantBuildings) {
+          if (Math.hypot(ib.x - world.x, ib.z - world.z) < snapRadius * 0.85) {
+            label = ib.name;
+            world.x = ib.x;
+            world.z = ib.z;
+            break;
+          }
         }
       }
       onSetWaypoint?.({ x: world.x, z: world.z, name: label });
@@ -486,7 +590,26 @@ export function createMapModal({
       ctx.restore();
     }
 
-    // 3. Monumentos / Puntos de interés
+    // 3. Etiquetas limpias sin solape: monumentos, edificios importantes y avenidas/calles principales
+    const placedBoxes = [];
+    const canPlaceBox = (x, y, bw, bh, pad = 4) => {
+      for (const box of placedBoxes) {
+        if (
+          !(
+            x + bw + pad < box.x ||
+            x - pad > box.x + box.w ||
+            y + bh + pad < box.y ||
+            y - pad > box.y + box.h
+          )
+        ) {
+          return false;
+        }
+      }
+      placedBoxes.push({ x, y, w: bw, h: bh });
+      return true;
+    };
+
+    // 3a. Monumentos / Puntos de interés
     for (const lm of activeLandmarks) {
       const pos = worldToScreen(lm.x, lm.z);
       if (pos.x < -60 || pos.x > w + 60 || pos.y < -60 || pos.y > h + 60) continue;
@@ -513,15 +636,105 @@ export function createMapModal({
       const textY = pos.y - 11 * dpr;
       const metrics = ctx.measureText(lm.name);
       const padX = 6 * dpr;
+      const boxW = metrics.width + padX * 2;
       const boxH = 17 * dpr;
-      ctx.fillStyle = 'rgba(12, 16, 24, 0.82)';
+      const boxX = pos.x - boxW / 2;
+      const boxY = textY - boxH + 2 * dpr;
+      placedBoxes.push({ x: boxX, y: boxY, w: boxW, h: boxH });
+      ctx.fillStyle = 'rgba(12, 16, 24, 0.86)';
       ctx.beginPath();
-      ctx.roundRect(pos.x - metrics.width / 2 - padX, textY - boxH + 2 * dpr, metrics.width + padX * 2, boxH, 5 * dpr);
+      ctx.roundRect(boxX, boxY, boxW, boxH, 5 * dpr);
       ctx.fill();
       ctx.fillStyle = '#f8fafc';
       ctx.fillText(lm.name, pos.x, textY - 2 * dpr);
       ctx.restore();
     }
+
+    // 3b. Edificios importantes con nombre (colegios, centro de salud, supermercados, iglesias, etc.)
+    const bldgDotColors = {
+      public: '#6aa7c9',
+      commercial: '#dfa054',
+      religious: '#c9724a',
+      industrial: '#94a3b8',
+      residential: '#cbd5e1',
+    };
+    const minBldgPrio = pixelsPerMeter >= 1.1 ? 1 : pixelsPerMeter >= 0.55 ? 2 : 3;
+    let bldgLabelsDrawn = 0;
+    const maxBldgLabels = pixelsPerMeter >= 1.1 ? 45 : 22;
+
+    ctx.save();
+    ctx.font = `600 ${Math.round(10 * dpr)}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    for (const ib of importantBuildings) {
+      if (ib.priority < minBldgPrio) break;
+      if (bldgLabelsDrawn >= maxBldgLabels) break;
+      const pos = worldToScreen(ib.x, ib.z);
+      if (pos.x < 10 || pos.x > w - 10 || pos.y < 10 || pos.y > h - 10) continue;
+
+      const labelText = ib.name.length > 26 ? ib.name.slice(0, 25) + '…' : ib.name;
+      const metrics = ctx.measureText(labelText);
+      const padX = 5 * dpr;
+      const boxW = metrics.width + padX * 2;
+      const boxH = 15 * dpr;
+      const boxX = pos.x - boxW / 2;
+      const boxY = pos.y - 8 * dpr - boxH;
+
+      if (!canPlaceBox(boxX, boxY, boxW, boxH, 4 * dpr)) continue;
+      bldgLabelsDrawn++;
+
+      const dotCol = bldgDotColors[ib.category] || '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 3.2 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = dotCol;
+      ctx.fill();
+      ctx.lineWidth = 1 * dpr;
+      ctx.strokeStyle = '#0f172a';
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(15, 20, 30, 0.78)';
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, 4 * dpr);
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(labelText, pos.x, boxY + boxH - 3 * dpr);
+    }
+    ctx.restore();
+
+    // 3c. Avenidas y calles principales
+    const minStreetTier = pixelsPerMeter >= 1.3 ? 1 : pixelsPerMeter >= 0.45 ? 2 : 3;
+    let streetLabelsDrawn = 0;
+    const maxStreetLabels = pixelsPerMeter >= 1.3 ? 42 : 20;
+
+    ctx.save();
+    ctx.font = `600 ${Math.round(9.5 * dpr)}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const sl of streetLabels) {
+      if (sl.tier < minStreetTier) break;
+      if (streetLabelsDrawn >= maxStreetLabels) break;
+      const pos = worldToScreen(sl.x, sl.z);
+      if (pos.x < 16 || pos.x > w - 16 || pos.y < 16 || pos.y > h - 16) continue;
+
+      const labelText = sl.name.length > 26 ? sl.name.slice(0, 25) + '…' : sl.name;
+      const metrics = ctx.measureText(labelText);
+      const padX = 5 * dpr;
+      const boxW = metrics.width + padX * 2;
+      const boxH = 14 * dpr;
+      const boxX = pos.x - boxW / 2;
+      const boxY = pos.y - boxH / 2;
+
+      if (!canPlaceBox(boxX, boxY, boxW, boxH, 6 * dpr)) continue;
+      streetLabelsDrawn++;
+
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, 3 * dpr);
+      ctx.fill();
+      ctx.fillStyle = sl.tier >= 2 ? '#93c5fd' : '#cbd5e1';
+      ctx.fillText(labelText, pos.x, pos.y + 0.5 * dpr);
+    }
+    ctx.restore();
 
     // 4. Icono del coche aparcado (siempre visible, especialmente útil a pie)
     if (car) {

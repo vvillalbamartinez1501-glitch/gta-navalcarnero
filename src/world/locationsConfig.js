@@ -79,6 +79,68 @@ export const INTERACTIVE_LOCATIONS = [
     exitHeading: 0,
   },
   {
+    id: 'colegio-entrada',
+    type: 'interior',
+    interiorType: 'school',
+    buildingMatch: /colegio|ceip|ies |instituto|escuela/i,
+    fallback: { x: -160, z: 120 },
+    radius: 4.2,
+    label: 'Entrar en Colegio / Instituto',
+    title: 'Colegio / Instituto de Navalcarnero',
+    subtitle: 'Aulas, pasillo de taquillas y conserjería',
+    exitHeading: 0,
+  },
+  {
+    id: 'supermercado-entrada',
+    type: 'interior',
+    interiorType: 'supermarket',
+    buildingMatch: /mercadona|lidl|aldi|carrefour|ahorramas|supermercado|dia\b/i,
+    fallback: { x: 85, z: -45 },
+    radius: 4.2,
+    label: 'Entrar en Supermercado',
+    title: 'Supermercado de Navalcarnero',
+    subtitle: 'Pasillos, frutería, panadería y cajas',
+    exitHeading: 0,
+  },
+  {
+    id: 'centro-salud-entrada',
+    type: 'interior',
+    interiorType: 'health_center',
+    buildingMatch: /centro de salud|ambulatorio|consultorio|cl[ií]nica|sanitario/i,
+    fallback: { x: 140, z: 95 },
+    radius: 4.2,
+    label: 'Entrar en Centro de Salud',
+    title: 'Centro de Salud de Navalcarnero',
+    subtitle: 'Recepción, sala de espera y consultas',
+    exitHeading: 0,
+  },
+  {
+    id: 'biblioteca-entrada',
+    type: 'interior',
+    interiorType: 'library',
+    buildingMatch: /biblioteca|casa de la cultura|centro cultural|museo del vino/i,
+    fallback: { x: -110, z: -140 },
+    radius: 4.2,
+    label: 'Entrar en Biblioteca / Cultura',
+    title: 'Biblioteca / Casa de la Cultura',
+    subtitle: 'Sala de lectura e historia de Navalcarnero',
+    exitHeading: 0,
+  },
+  {
+    id: 'policia-entrada',
+    type: 'interior',
+    interiorType: 'police_station',
+    buildingMatch: /polic[ií]a|guardia civil|comisar[ií]a/i,
+    landmarkId: 'ayuntamiento',
+    offset: { x: 22, z: 14 },
+    fallback: { x: -102, z: -340 },
+    radius: 4.2,
+    label: 'Entrar en Policía Local',
+    title: 'Policía Local de Navalcarnero',
+    subtitle: 'Atención ciudadana, centralita y custodia',
+    exitHeading: 0,
+  },
+  {
     id: 'placa-plaza-segovia',
     type: 'info',
     landmarkId: 'plaza-segovia',
@@ -182,26 +244,54 @@ export const NAMED_NPCS = [
 ];
 
 /**
- * Resuelve la posición final (x, z) de una entrada usando el landmark correspondiente
- * (si está cargado) o sus coordenadas fallback, y la ajusta a un punto libre de colisiones.
+ * Resuelve la posición final (x, z) de una entrada usando el edificio real del mapa,
+ * el landmark correspondiente o sus coordenadas fallback, y la ajusta a un punto libre de colisiones.
  */
-export function resolveLocationPosition(entry, landmarks = [], findSafePoint = null) {
+export function resolveLocationPosition(entry, landmarks = [], findSafePoint = null, buildings = []) {
   let baseX = entry.fallback?.x ?? 0;
   let baseZ = entry.fallback?.z ?? 0;
+  let matchedBuildingName = null;
 
-  if (entry.landmarkId && Array.isArray(landmarks)) {
+  if (entry.buildingMatch && Array.isArray(buildings) && buildings.length > 0) {
+    let bestB = null;
+    let bestDist = Infinity;
+    for (const b of buildings) {
+      if (!b.polygon || b.polygon.length < 3) continue;
+      const text = `${b.name || ''} ${b.use || ''} ${b.type || ''}`;
+      if (!entry.buildingMatch.test(text)) continue;
+      let sx = 0, sz = 0, maxZ = -Infinity;
+      for (const p of b.polygon) {
+        sx += p.x;
+        sz += p.z;
+        if (p.z > maxZ) maxZ = p.z;
+      }
+      const cx = sx / b.polygon.length;
+      const cz = sz / b.polygon.length;
+      // Priorizar edificios con nombre propio más cercanos al centro de Navalcarnero
+      const dist = Math.hypot(cx + 66, cz - 9) - (b.name ? 400 : 0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestB = { cx, cz, maxZ, name: b.name };
+      }
+    }
+    if (bestB) {
+      baseX = bestB.cx;
+      baseZ = bestB.maxZ + 3.2;
+      matchedBuildingName = bestB.name || null;
+    }
+  }
+
+  if (!matchedBuildingName && entry.landmarkId && Array.isArray(landmarks)) {
     const lm = landmarks.find((item) => item.id === entry.landmarkId);
     if (lm && Number.isFinite(lm.x) && Number.isFinite(lm.z)) {
       baseX = lm.x + (entry.offset?.x ?? 0);
       baseZ = lm.z + (entry.offset?.z ?? 0);
     }
-  } else if (Number.isFinite(entry.x) && Number.isFinite(entry.z)) {
+  } else if (!matchedBuildingName && Number.isFinite(entry.x) && Number.isFinite(entry.z)) {
     baseX = entry.x;
     baseZ = entry.z;
   }
 
-  if (typeof findSafePoint === 'function') {
-    return findSafePoint(baseX, baseZ, 0.7);
-  }
-  return { x: baseX, z: baseZ };
+  const pos = typeof findSafePoint === 'function' ? findSafePoint(baseX, baseZ, 0.9) : { x: baseX, z: baseZ };
+  return { ...pos, matchedBuildingName };
 }

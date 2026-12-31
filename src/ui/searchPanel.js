@@ -102,15 +102,25 @@ function buildSearchIndex(mapData, landmarks = []) {
     });
   }
 
-  // 3. Edificios con nombre
+  // 3. Todos los edificios con nombre propio (con su uso real y calle asignada)
+  const categoryBadgeMap = {
+    public: 'Público',
+    commercial: 'Comercio',
+    religious: 'Histórico',
+    industrial: 'Industrial',
+    residential: 'Edificio',
+  };
+
   for (const b of mapData.buildings || []) {
     if (!b.name || !b.polygon || b.polygon.length < 3) continue;
     const c = getPolygonCenter(b.polygon);
+    const useText = b.use || categoryBadgeMap[b.category] || 'Edificio';
+    const subtitle = b.street ? `${useText} · ${b.street}` : useText;
     addEntry({
       name: b.name,
-      subtitle: 'Edificio',
-      category: 'Lugar',
-      priority: 2,
+      subtitle,
+      category: categoryBadgeMap[b.category] || 'Lugar',
+      priority: b.category === 'public' || b.category === 'religious' ? 2.5 : 2,
       x: c.x,
       z: c.z,
     });

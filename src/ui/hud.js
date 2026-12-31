@@ -24,6 +24,10 @@ export function createHUD({
   const driftIndicator = document.getElementById('drift-indicator');
   const speedometerCard = document.querySelector('.speedometer-card');
   const locationLabel = document.getElementById('location-label');
+  const buildingInfoPill = document.getElementById('building-info-pill');
+  const buildingInfoDot = document.getElementById('building-info-dot');
+  const buildingInfoName = document.getElementById('building-info-name');
+  const buildingInfoMeta = document.getElementById('building-info-meta');
   const landmarkToast = document.getElementById('landmark-toast');
   const landmarkToastTag = document.querySelector('.landmark-toast-tag');
   const landmarkToastTitle = document.getElementById('landmark-toast-title');
@@ -345,20 +349,239 @@ export function createHUD({
     }, 550);
   }
 
-  // Índice rápido de calles con nombre y monumentos para mostrar dónde estás en Navalcarnero
-  let namedRoadPoints = [];
+  // Índices espaciales rápidos de tramos de calle, plazas, edificios con nombre y monumentos
+  const CATEGORY_DOT_COLORS = {
+    residential: '#d5d1c9',
+    public: '#6aa7c9',
+    commercial: '#dfa054',
+    industrial: '#7d8b99',
+    religious: '#c9724a',
+  };
+
+  const CATEGORY_LABELS = {
+    residential: 'Residencial',
+    public: 'Edificio público',
+    commercial: 'Comercial',
+    industrial: 'Industrial',
+    religious: 'Histórico / Cultural',
+  };
+
+  const ROAD_CELL = 80;
+  const BLDG_CELL = 70;
+  let roadSegmentGrid = new Map();
+  let namedSquares = [];
+  let namedBuildingGrid = new Map();
   let registeredLandmarks = [];
   let activeLandmarkId = null;
   let toastTimeout = null;
 
-  function setMapData(mapData, landmarks = []) {
-    namedRoadPoints = [];
-    registeredLandmarks = landmarks || [];
-    for (const r of mapData.roads || []) {
-      if (!r.name || !r.points || r.points.length === 0) continue;
-      const mid = r.points[Math.floor(r.points.length / 2)];
-      namedRoadPoints.push({ x: mid.x, z: mid.z, name: r.name });
+  function distSqPointToSegment(px, pz, ax, az, bx, bz) {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const lenSq = dx * dx + dz * dz;
+    if (lenSq < 1e-8) {
+      const ex = px - ax;
+      const ez = pz - az;
+      return ex * ex + ez * ez;
     }
+    let t = ((px - ax) * dx + (pz - az) * dz) / lenSq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const ex = px - (ax + t * dx);
+    const ez = pz - (az + t * dz);
+    return ex * ex + ez * ez;
+  }
+
+  function pointInPoly2D(px, pz, poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i].x;
+      const zi = poly[i].z;
+      const xj = poly[j].x;
+      const zj = poly[j].z;
+      const intersect =
+        zi > pz !== zj > pz && px < ((xj - xi) * (pz - zi)) / (zj - zi + 1e-12) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function distToBbox(px, pz, b) {
+    const dx = px < b.minX ? b.minX - px : px > b.maxX ? px - b.maxX : 0;
+    const dz = pz < b.minZ ? b.minZ - pz : pz > b.maxZ ? pz - b.maxZ : 0;
+    return Math.hypot(dx, dz);
+  }
+
+  function setMapData(mapData, landmarks = []) {
+    roadSegmentGrid = new Map();
+    namedSquares = [];
+    namedBuildingGrid = new Map();
+    registeredLandmarks = landmarks || [];
+
+    // 1. Indexar todos los segmentos de calles con nombre
+    for (const r of mapData.roads || []) {
+      if (!r.name || !r.points || r.points.length < 2) continue;
+      for (let i = 0; i < r.points.length - 1; i++) {
+        const a = r.points[i];
+        const b = r.points[i + 1];
+        const seg = { ax: a.x, az: a.z, bx: b.x, bz: b.z, name: r.name };
+        const x0 = Math.floor(Math.min(a.x, b.x) / ROAD_CELL);
+        const x1 = Math.floor(Math.max(a.x, b.x) / ROAD_CELL);
+        const z0 = Math.floor(Math.min(a.z, b.z) / ROAD_CELL);
+        const z1 = Math.floor(Math.max(a.z, b.z) / ROAD_CELL);
+        for (let cx = x0; cx <= x1; cx++) {
+          for (let cz = z0; cz <= z1; cz++) {
+            const key = `${cx},${cz}`;
+            let arr = roadSegmentGrid.get(key);
+            if (!arr) {
+              arr = [];
+              roadSegmentGrid.set(key, arr);
+            }
+            arr.push(seg);
+          }
+        }
+      }
+    }
+
+    // 2. Indexar plazas con nombre
+    for (const area of mapData.areas || []) {
+      if (area.kind !== 'square' || !area.name || !area.polygon || area.polygon.length < 3) continue;
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const p of area.polygon) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+      }
+      namedSquares.push({ name: area.name, polygon: area.polygon, minX, maxX, minZ, maxZ });
+    }
+
+    // 3. Indexar todos los edificios con nombre propio para mostrar su ficha al pasar cerca
+    for (const b of mapData.buildings || []) {
+      if (!b.name || !b.polygon || b.polygon.length < 3) continue;
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      let sx = 0, sz = 0;
+      for (const p of b.polygon) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+        sx += p.x;
+        sz += p.z;
+      }
+      const item = {
+        id: b.id,
+        name: b.name,
+        category: b.category || 'residential',
+        use: b.use || CATEGORY_LABELS[b.category] || 'Edificio',
+        street: b.street || null,
+        cx: sx / b.polygon.length,
+        cz: sz / b.polygon.length,
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+      };
+      const x0 = Math.floor(minX / BLDG_CELL);
+      const x1 = Math.floor(maxX / BLDG_CELL);
+      const z0 = Math.floor(minZ / BLDG_CELL);
+      const z1 = Math.floor(maxZ / BLDG_CELL);
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const key = `${cx},${cz}`;
+          let arr = namedBuildingGrid.get(key);
+          if (!arr) {
+            arr = [];
+            namedBuildingGrid.set(key, arr);
+          }
+          arr.push(item);
+        }
+      }
+    }
+  }
+
+  function findNearestStreetName(x, z) {
+    // 1. Comprobar si el jugador está dentro de una plaza con nombre
+    for (const sq of namedSquares) {
+      if (x >= sq.minX && x <= sq.maxX && z >= sq.minZ && z <= sq.maxZ) {
+        if (pointInPoly2D(x, z, sq.polygon)) {
+          return sq.name;
+        }
+      }
+    }
+
+    // 2. Buscar el segmento `highway` con nombre más cercano
+    for (const rad of [60, 140, 260]) {
+      const x0 = Math.floor((x - rad) / ROAD_CELL);
+      const x1 = Math.floor((x + rad) / ROAD_CELL);
+      const z0 = Math.floor((z - rad) / ROAD_CELL);
+      const z1 = Math.floor((z + rad) / ROAD_CELL);
+      let bestDistSq = rad * rad;
+      let bestName = null;
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const arr = roadSegmentGrid.get(`${cx},${cz}`);
+          if (!arr) continue;
+          for (const seg of arr) {
+            const dSq = distSqPointToSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+            if (dSq < bestDistSq) {
+              bestDistSq = dSq;
+              bestName = seg.name;
+            }
+          }
+        }
+      }
+      if (bestName) return bestName;
+    }
+    return null;
+  }
+
+  function findNearbyNamedBuilding(state) {
+    const x = state.x;
+    const z = state.z;
+    const heading = state.heading || 0;
+    // Dirección hacia delante del jugador (heading=0 -> Norte/-Z)
+    const fwdX = -Math.sin(heading);
+    const fwdZ = -Math.cos(heading);
+
+    const searchR = 52;
+    const x0 = Math.floor((x - searchR) / BLDG_CELL);
+    const x1 = Math.floor((x + searchR) / BLDG_CELL);
+    const z0 = Math.floor((z - searchR) / BLDG_CELL);
+    const z1 = Math.floor((z + searchR) / BLDG_CELL);
+
+    const seen = new Set();
+    let best = null;
+    let bestScore = Infinity;
+
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cz = z0; cz <= z1; cz++) {
+        const arr = namedBuildingGrid.get(`${cx},${cz}`);
+        if (!arr) continue;
+        for (const b of arr) {
+          if (seen.has(b.id)) continue;
+          seen.add(b.id);
+          const dEdge = distToBbox(x, z, b);
+          if (dEdge > 46) continue;
+
+          const dx = b.cx - x;
+          const dz = b.cz - z;
+          const dCenter = Math.hypot(dx, dz) || 1;
+          const dot = (dx / dCenter) * fwdX + (dz / dCenter) * fwdZ;
+
+          // Mostrar si está muy cerca (<= 22m) o si el jugador apunta/mira hacia él (<= 46m y dot > 0.45)
+          if (dEdge <= 22 || (dEdge <= 46 && dot > 0.45)) {
+            const score = dEdge - (dot > 0.45 ? dot * 12 : 0);
+            if (score < bestScore) {
+              bestScore = score;
+              best = b;
+            }
+          }
+        }
+      }
+    }
+
+    return best;
   }
 
   function showToast(tag, title, subtitle = '') {
@@ -438,10 +661,13 @@ export function createHUD({
     }
 
     streetCheckTimer += dt;
-    if (!inInteriorMode && streetCheckTimer > 0.35 && locationLabel) {
+    if (!inInteriorMode && streetCheckTimer > 0.25 && locationLabel) {
       streetCheckTimer = 0;
 
-      // Comprobar proximidad a monumentos emblemáticos
+      // 1. Calle / plaza actual exacta por segmento highway más cercano
+      const streetName = findNearestStreetName(state.x, state.z);
+
+      // Comprobar proximidad a monumentos emblemáticos para toast discreto
       let nearestLandmark = null;
       let nearestDist = Infinity;
       for (const lm of registeredLandmarks) {
@@ -454,26 +680,38 @@ export function createHUD({
       }
 
       if (nearestLandmark) {
-        locationLabel.textContent = `${nearestLandmark.name} · Navalcarnero`;
+        locationLabel.textContent = streetName
+          ? `${streetName} · ${nearestLandmark.name}`
+          : `${nearestLandmark.name} · Navalcarnero`;
         if (activeLandmarkId !== nearestLandmark.id) {
           activeLandmarkId = nearestLandmark.id;
           showLandmarkToast(nearestLandmark);
         }
       } else {
         activeLandmarkId = null;
-        if (namedRoadPoints.length > 0) {
-          let bestDist = Infinity;
-          let bestName = 'Navalcarnero, Madrid';
-          for (const pt of namedRoadPoints) {
-            const d = (pt.x - state.x) ** 2 + (pt.z - state.z) ** 2;
-            if (d < bestDist) {
-              bestDist = d;
-              bestName = pt.name;
-            }
+        locationLabel.textContent = streetName
+          ? `${streetName} · Navalcarnero`
+          : 'Navalcarnero · Madrid';
+      }
+
+      // 2. Identificación discreta de edificio con nombre cercano o frente al jugador
+      if (buildingInfoPill && buildingInfoName && buildingInfoMeta) {
+        const nearB = findNearbyNamedBuilding(state);
+        if (nearB) {
+          buildingInfoName.textContent = nearB.name;
+          buildingInfoMeta.textContent = nearB.street
+            ? `${nearB.use} · ${nearB.street}`
+            : nearB.use;
+          if (buildingInfoDot) {
+            buildingInfoDot.style.background = CATEGORY_DOT_COLORS[nearB.category] || '#6aa7c9';
           }
-          locationLabel.textContent = bestDist < 120 * 120 ? `${bestName} · Navalcarnero` : 'Navalcarnero · Madrid';
+          buildingInfoPill.classList.remove('hidden');
+        } else {
+          buildingInfoPill.classList.add('hidden');
         }
       }
+    } else if (inInteriorMode && buildingInfoPill) {
+      buildingInfoPill.classList.add('hidden');
     }
   }
 
