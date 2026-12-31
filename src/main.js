@@ -12,6 +12,10 @@ import { createMinimap } from './ui/minimap.js';
 import { createHUD } from './ui/hud.js';
 import { createMapModal } from './ui/mapModal.js';
 import { createSearchPanel } from './ui/searchPanel.js';
+import { INTERACTIVE_LOCATIONS, resolveLocationPosition } from './world/locationsConfig.js';
+import { createInteractionSystem } from './world/interactions.js';
+import { createNPCSystem } from './world/npcs.js';
+import { createInteriorManager } from './world/interiors.js';
 
 async function bootstrap() {
   const canvas = document.getElementById('game-canvas');
@@ -50,6 +54,9 @@ async function bootstrap() {
   let minimap = null;
   let mapModal = null;
   let searchPanel = null;
+  let interactionSystem = null;
+  let npcSystem = null;
+  let interiorManager = null;
 
   // Estado de juego: 'car' (conduciendo) o 'foot' (a pie) y marcador GPS
   let mode = 'car';
@@ -57,8 +64,13 @@ async function bootstrap() {
 
   const environment = createEnvironment(scene, renderer);
 
-  function getActiveState() {
+  function getExteriorState() {
     return mode === 'foot' && playerController ? playerController.state : physics.state;
+  }
+
+  function getActiveState() {
+    if (interiorManager?.isInside()) return interiorManager.getPlayerState();
+    return getExteriorState();
   }
 
   function syncModalLock() {
@@ -76,6 +88,10 @@ async function bootstrap() {
 
   function teleportActive(x, z, label = null) {
     if (!physics || !playerController || !followCamera) return;
+    if (interiorManager?.isInside()) {
+      interiorManager.exit({ playerController, followCamera, immediate: true });
+    }
+    hud.closeDialogue();
     if (mode === 'foot') {
       playerController.teleportTo(x, z);
       character.updateVisuals(playerController.state, 0.016);
@@ -98,6 +114,8 @@ async function bootstrap() {
 
   function toggleVehicleMode() {
     if (!physics || !playerController || !character || !followCamera) return;
+    if (interiorManager?.isInside() || interiorManager?.isTransitioning()) return;
+    hud.closeDialogue();
 
     if (mode === 'car') {
       // Bajar del coche
@@ -122,6 +140,10 @@ async function bootstrap() {
     },
     onRespawn: () => {
       if (!physics || !followCamera) return;
+      if (interiorManager?.isInside()) {
+        interiorManager.exit({ playerController, followCamera, immediate: true });
+      }
+      hud.closeDialogue();
       if (mode === 'foot') {
         mode = 'car';
         playerController.state.active = false;
@@ -132,6 +154,16 @@ async function bootstrap() {
       followCamera.snapTo(physics.state);
     },
     onToggleVehicle: toggleVehicleMode,
+    onInteract: () => {
+      if (interiorManager?.isTransitioning()) return;
+      if (interiorManager?.isInside()) {
+        if (interiorManager.isNearExit()) {
+          interiorManager.exit({ playerController, followCamera });
+        }
+        return;
+      }
+      interactionSystem?.triggerActive();
+    },
     onToggleMap: () => {
       if (searchPanel?.isOpen()) searchPanel.close();
       mapModal?.toggle();
@@ -143,10 +175,13 @@ async function bootstrap() {
     onClearWaypoint: clearWaypoint,
   });
 
-  // Cerrar mapa completo con Escape
+  // Cerrar mapa completo, buscador o diálogo con Escape
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (mapModal?.isOpen()) {
+      if (hud.isDialogueOpen()) {
+        e.preventDefault();
+        hud.closeDialogue();
+      } else if (mapModal?.isOpen()) {
         e.preventDefault();
         mapModal.close();
       } else if (searchPanel?.isOpen()) {
@@ -194,10 +229,66 @@ async function bootstrap() {
   followCamera = createFollowCamera(camera, renderer.domElement);
   minimap = createMinimap(minimapCanvas, minimapNorth, mapData, cityAssets.landmarks);
 
+  // 3b. Sistemas de interacciones, interiores y NPCs/peatones
+  interactionSystem = createInteractionSystem(scene);
+  interiorManager = createInteriorManager({
+    exteriorScene: scene,
+    character,
+    onStateChange: (nextState, loc) => {
+      const inside = nextState === 'interior';
+      cityAssets.cityGroup.visible = !inside;
+      npcSystem?.setVisible(!inside);
+      interactionSystem?.setVisible(!inside);
+      hud.setInteriorMode(inside, loc?.title || 'Interior');
+      hud.setInteractionPrompt(null);
+      if (inside && loc) {
+        hud.showToast('INTERIOR', loc.title, loc.subtitle || 'Pulsa [E] en la puerta para salir');
+      }
+    },
+  });
+
+  for (const loc of INTERACTIVE_LOCATIONS) {
+    const pos = resolveLocationPosition(loc, cityAssets.landmarks, playerController.findSafePoint);
+    interactionSystem.registerZone({
+      id: loc.id,
+      type: loc.type,
+      x: pos.x,
+      z: pos.z,
+      radius: loc.radius,
+      label: loc.label,
+      data: loc,
+      onInteract: () => {
+        if (loc.type === 'interior') {
+          interiorManager.enter(loc, {
+            playerState: playerController.state,
+            followCamera,
+          });
+        } else if (loc.type === 'info') {
+          hud.openDialogue({
+            speaker: loc.title,
+            role: loc.role || 'Información local',
+            lines: loc.dialogue,
+          });
+        }
+      },
+    });
+  }
+
+  npcSystem = createNPCSystem({
+    scene,
+    mapData,
+    collisionWorld: cityAssets.collisionWorld,
+    landmarks: cityAssets.landmarks,
+    plazaCenter: cityAssets.plazaCenter,
+    findSafePoint: playerController.findSafePoint,
+    interactionSystem,
+    onStartDialogue: (payload) => hud.openDialogue(payload),
+  });
+
   mapModal = createMapModal({
     mapData,
     landmarks: cityAssets.landmarks,
-    getPlayerState: getActiveState,
+    getPlayerState: getExteriorState,
     getCarState: () => physics.state,
     isOnFoot: () => mode === 'foot',
     getWaypoint: () => waypoint,
@@ -210,7 +301,7 @@ async function bootstrap() {
   searchPanel = createSearchPanel({
     mapData,
     landmarks: cityAssets.landmarks,
-    getPlayerState: getActiveState,
+    getPlayerState: getExteriorState,
     onSetWaypoint: (wp) => {
       setWaypoint(wp);
       hud.showToast('RUTA GPS', wp.name, 'Marcado en el minimapa y mapa completo');
@@ -290,6 +381,28 @@ async function bootstrap() {
 
     const input = hud.getInput();
 
+    // --- Modo Interior (escena exterior pausada y oculta) ---
+    if (interiorManager?.isInside()) {
+      interiorManager.update(input, followCamera, dt);
+      const interiorState = interiorManager.getPlayerState();
+      hud.setInteractionPrompt(
+        interiorManager.isNearExit()
+          ? { label: 'Salir al exterior', type: 'interior' }
+          : null
+      );
+      hud.update(interiorState, dt, {
+        isOnFoot: true,
+        nearCar: false,
+        waypoint: null,
+      });
+      if (mapModal.isOpen()) {
+        mapModal.render();
+      }
+      renderer.render(interiorManager.scene, camera);
+      return;
+    }
+
+    // --- Modo Exterior ---
     if (mode === 'foot') {
       // El coche frena suavemente y queda aparcado
       physics.update(parkedCarInput, dt);
@@ -308,6 +421,14 @@ async function bootstrap() {
     }
 
     const activeState = getActiveState();
+
+    // Actualizar NPCs/peatones y zonas interactivas
+    npcSystem?.update(dt, activeState, physics.state, mode === 'foot');
+    const activeZone = interactionSystem?.update(activeState, dt, {
+      isOnFoot: mode === 'foot',
+      disabled: Boolean(interiorManager?.isTransitioning() || hud.isDialogueOpen()),
+    });
+    hud.setInteractionPrompt(activeZone ? { label: activeZone.label, type: activeZone.type } : null);
 
     // Comprobar llegada automática al marcador de destino (Waypoint)
     if (waypoint && Math.hypot(waypoint.x - activeState.x, waypoint.z - activeState.z) < 12) {

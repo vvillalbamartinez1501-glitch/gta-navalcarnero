@@ -66,6 +66,7 @@
             <div class="controls-body" id="controls-body">
               <div class="control-row"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Flechas <span>Conducir / Caminar</span></div>
               <div class="control-row"><kbd>E</kbd> / <kbd>F</kbd> <span>Subir / Bajar del coche</span></div>
+              <div class="control-row"><kbd>E</kbd> <span>Hablar / Entrar / Interactuar</span></div>
               <div class="control-row"><kbd>Shift</kbd> <span>Correr (a pie)</span></div>
               <div class="control-row"><kbd>Espacio</kbd> <span>Freno / Saltar</span></div>
               <div class="control-row"><kbd>M</kbd> <span>Mapa completo</span></div>
@@ -73,6 +74,31 @@
               <div class="control-row"><kbd>R</kbd> <span>Reaparecer en Plaza</span></div>
               <div class="control-row"><kbd>T</kbd> <span>Cambiar hora del día</span></div>
             </div>
+          </div>
+        </div>
+
+        <!-- Botón contextual de interacción (NPCs, puertas, placas, salir interior) -->
+        <button id="interaction-prompt-btn" class="interaction-prompt-btn hidden" type="button">
+          <span id="interaction-prompt-dot" class="interaction-prompt-dot"></span>
+          <span id="interaction-prompt-text">Interactuar</span>
+          <kbd>E</kbd>
+        </button>
+
+        <!-- Cuadro de diálogo de NPCs y placas informativas -->
+        <div id="dialogue-box" class="dialogue-box hidden" role="dialog" aria-live="polite">
+          <div class="dialogue-header">
+            <div class="dialogue-speaker-wrap">
+              <span id="dialogue-role" class="dialogue-role">VECINO</span>
+              <div id="dialogue-speaker" class="dialogue-speaker">Don Mariano</div>
+            </div>
+            <button id="dialogue-close-btn" class="dialogue-close-btn" type="button" title="Cerrar [Esc]" aria-label="Cerrar diálogo">✕</button>
+          </div>
+          <p id="dialogue-text" class="dialogue-text"></p>
+          <div class="dialogue-footer">
+            <span id="dialogue-page" class="dialogue-page">1 / 1</span>
+            <button id="dialogue-next-btn" class="dialogue-next-btn" type="button">
+              Siguiente <kbd>E</kbd>
+            </button>
           </div>
         </div>
 
@@ -118,6 +144,8 @@
           <button class="touch-respawn" data-action="respawn" aria-label="Reaparecer en Plaza de Segovia">↺ Plaza</button>
         </div>
       </div>
+      <!-- Fundido a negro para transiciones exterior <-> interior -->
+      <div id="transition-fade" class="transition-fade" aria-hidden="true"></div>
     </div>
 
     <script type="module" src="/src/main.js"></script>

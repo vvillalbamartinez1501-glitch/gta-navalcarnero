@@ -253,10 +253,11 @@ export function createPlayerController(collisionWorld) {
       }
     }
 
-    // Límite suave del mapa
+    // Límite suave del mapa adaptado al radio real de mapData
+    const mapBoundary = Math.max(MAP_BOUNDARY, (collisionWorld.mapRadius || 1200) - 40);
     const distFromOrigin = Math.hypot(state.x, state.z);
-    if (distFromOrigin > MAP_BOUNDARY) {
-      const inv = MAP_BOUNDARY / distFromOrigin;
+    if (distFromOrigin > mapBoundary) {
+      const inv = mapBoundary / distFromOrigin;
       state.x *= inv;
       state.z *= inv;
     }

@@ -15,6 +15,20 @@ import {
 import { buildLandmarks } from './landmarks.js';
 
 /**
+ * Hash determinista para IDs numéricos o cadenas (p. ej. referencias catastrales).
+ */
+function hashId(id) {
+  if (typeof id === 'number' && Number.isFinite(id)) return Math.abs(Math.trunc(id));
+  const str = String(id ?? '0');
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+/**
  * Extrae una sub-geometría no indexada de los rangos de vértices que pertenecen a un materialIndex.
  */
 function extractGroupGeometry(geo, targetMaterialIndex) {
@@ -56,9 +70,10 @@ function extractGroupGeometry(geo, targetMaterialIndex) {
 }
 
 /**
- * Crea un THREE.Shape en el plano (x, -z) asegurando orientación antihoraria.
+ * Crea un THREE.Shape en el plano (x, -z) asegurando orientación antihoraria (CCW)
+ * para el contorno exterior y horaria (CW) para los huecos/patios interiores.
  */
-function polygonToShape(poly) {
+function polygonToShape(poly, holes = []) {
   const pts = signedAreaXZ(poly) < 0 ? [...poly].reverse() : poly;
   const shape = new THREE.Shape();
   shape.moveTo(pts[0].x, -pts[0].z);
@@ -66,7 +81,40 @@ function polygonToShape(poly) {
     shape.lineTo(pts[i].x, -pts[i].z);
   }
   shape.closePath();
-  return shape;
+
+  let holesAdded = 0;
+  if (Array.isArray(holes) && holes.length > 0) {
+    for (const hole of holes) {
+      if (!Array.isArray(hole) || hole.length < 3) continue;
+      const hArea = signedAreaXZ(hole);
+      if (Math.abs(hArea) < 0.5) continue;
+      // En THREE.Shape los agujeros deben ir en sentido horario (signedAreaXZ < 0)
+      const hPts = hArea > 0 ? [...hole].reverse() : hole;
+      const holePath = new THREE.Path();
+      holePath.moveTo(hPts[0].x, -hPts[0].z);
+      for (let i = 1; i < hPts.length; i++) {
+        holePath.lineTo(hPts[i].x, -hPts[i].z);
+      }
+      holePath.closePath();
+      shape.holes.push(holePath);
+      holesAdded++;
+    }
+  }
+
+  return { shape, holesAdded };
+}
+
+/**
+ * Calcula la altura real del edificio con límites sensatos (`levels * 3.2` o altura explícita).
+ */
+function resolveBuildingHeight(b) {
+  if (Number.isFinite(b.height) && b.height >= 2.4 && b.height <= 65) {
+    return b.height;
+  }
+  if (Number.isFinite(b.levels) && b.levels >= 1) {
+    return Math.max(3.2, Math.min(58, b.levels * 3.2));
+  }
+  return 6.4;
 }
 
 /**
@@ -89,7 +137,6 @@ function buildRoadRibbon(points, width, yElevation) {
     const len = Math.hypot(dx, dz);
     if (len < 0.05) continue;
 
-    // Perpendicular en el plano XZ
     const nx = -dz / len;
     const nz = dx / len;
 
@@ -107,7 +154,6 @@ function buildRoadRibbon(points, width, yElevation) {
     const v1 = (distAccum + len) / 14;
     distAccum += len;
 
-    // Dos triángulos con normal +Y (antihorario visto desde +Y: aL -> bL -> bR, aL -> bR -> aR)
     positions.push(
       axL, yElevation, azL,
       bxL, yElevation, bzL,
@@ -128,7 +174,6 @@ function buildRoadRibbon(points, width, yElevation) {
       1, v0
     );
 
-    // Junta octogonal pequeña en los vértices intermedios para cubrir esquinas cerradas
     if (i < points.length - 2) {
       const segs = 6;
       for (let s = 0; s < segs; s++) {
@@ -156,7 +201,7 @@ function buildRoadRibbon(points, width, yElevation) {
 /**
  * Construye el grid espacial 2D para colisiones rápidas O(1) contra edificios.
  */
-function buildCollisionGrid(colliders, cellSize = 40) {
+function buildCollisionGrid(colliders, cellSize = 40, mapRadius = 1600) {
   const grid = new Map();
 
   for (const col of colliders) {
@@ -180,6 +225,7 @@ function buildCollisionGrid(colliders, cellSize = 40) {
 
   return {
     cellSize,
+    mapRadius,
     colliders,
     query(x, z, radius) {
       const results = [];
@@ -207,28 +253,235 @@ function buildCollisionGrid(colliders, cellSize = 40) {
 }
 
 /**
+ * Construye una cubierta a dos aguas (gable roof) para edificios casi rectangulares (4 vértices).
+ */
+function buildGableRoofGeometry(polygon, baseHeight, peakHeight) {
+  if (polygon.length !== 4) return null;
+  const pts = signedAreaXZ(polygon) < 0 ? [...polygon].reverse() : polygon;
+
+  // Buscar el par de aristas más largas (cumbrera paralela a ellas)
+  const len0 = Math.hypot(pts[1].x - pts[0].x, pts[1].z - pts[0].z);
+  const len1 = Math.hypot(pts[2].x - pts[1].x, pts[2].z - pts[1].z);
+  if (Math.min(len0, len1) < 2.2) return null;
+
+  // Reordenar para que (p0->p1) y (p3->p2) sean los lados largos (aleros)
+  const [p0, p1, p2, p3] = len0 >= len1 ? [pts[0], pts[1], pts[2], pts[3]] : [pts[1], pts[2], pts[3], pts[0]];
+
+  // Cumbrera central entre los puntos medios de los hastiales (p0-p3) y (p1-p2)
+  const r0 = { x: (p0.x + p3.x) * 0.5, z: (p0.z + p3.z) * 0.5 };
+  const r1 = { x: (p1.x + p2.x) * 0.5, z: (p1.z + p2.z) * 0.5 };
+
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const norm = new THREE.Vector3();
+
+  function pushTri(ax, ay, az, bx, by, bz, cx, cy, cz, u0, v0, u1, v1, u2, v2) {
+    vA.set(ax, ay, az);
+    vB.set(bx, by, bz);
+    vC.set(cx, cy, cz);
+    e1.subVectors(vB, vA);
+    e2.subVectors(vC, vA);
+    norm.crossVectors(e1, e2);
+    const len = norm.length();
+    if (len < 1e-6) return;
+    norm.divideScalar(len);
+    positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    for (let k = 0; k < 3; k++) normals.push(norm.x, norm.y, norm.z);
+    uvs.push(u0, v0, u1, v1, u2, v2);
+  }
+
+  function pushQuadUp(a, b, c, d, ay, by, cy, dy) {
+    const w = Math.hypot(b.x - a.x, b.z - a.z);
+    const s = Math.hypot(c.x - b.x, c.z - b.z, cy - by);
+    // Verificar normal +Y
+    vA.set(a.x, ay, a.z);
+    vB.set(b.x, by, b.z);
+    vC.set(c.x, cy, c.z);
+    e1.subVectors(vB, vA);
+    e2.subVectors(vC, vA);
+    norm.crossVectors(e1, e2);
+    if (norm.y < 0) {
+      pushTri(a.x, ay, a.z, c.x, cy, c.z, b.x, by, b.z, 0, 0, w, s, w, 0);
+      pushTri(a.x, ay, a.z, d.x, dy, d.z, c.x, cy, c.z, 0, 0, 0, s, w, s);
+    } else {
+      pushTri(a.x, ay, a.z, b.x, by, b.z, c.x, cy, c.z, 0, 0, w, 0, w, s);
+      pushTri(a.x, ay, a.z, c.x, cy, c.z, d.x, dy, d.z, 0, 0, w, s, 0, s);
+    }
+  }
+
+  const ridgeY = baseHeight + peakHeight;
+  // Dos faldones principales
+  pushQuadUp(p0, p1, r1, r0, baseHeight, baseHeight, ridgeY, ridgeY);
+  pushQuadUp(p2, p3, r0, r1, baseHeight, baseHeight, ridgeY, ridgeY);
+
+  // Dos hastiales triangulares (cerrar extremos)
+  const g0Len = Math.hypot(p3.x - p0.x, p3.z - p0.z);
+  const g1Len = Math.hypot(p2.x - p1.x, p2.z - p1.z);
+  pushTri(p0.x, baseHeight, p0.z, r0.x, ridgeY, r0.z, p3.x, baseHeight, p3.z, 0, 0, g0Len * 0.5, peakHeight, g0Len, 0);
+  pushTri(p1.x, baseHeight, p1.z, p2.x, baseHeight, p2.z, r1.x, ridgeY, r1.z, 0, 0, g1Len, 0, g1Len * 0.5, peakHeight);
+
+  if (positions.length === 0) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geo;
+}
+
+/**
+ * Construye un tejado inclinado a cuatro aguas con alero sobresaliente (0.28m) para edificios históricos/residenciales.
+ */
+function buildPitchedRoofGeometry(polygon, baseHeight, peakHeight, cx, cz) {
+  const pts = signedAreaXZ(polygon) < 0 ? [...polygon].reverse() : polygon;
+  const n = pts.length;
+  if (n < 3 || n > 14) return null;
+
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const eaveOverhang = 0.28;
+
+  const expanded = pts.map((p) => {
+    const dx = p.x - cx;
+    const dz = p.z - cz;
+    const d = Math.hypot(dx, dz) || 1;
+    return {
+      x: p.x + (dx / d) * eaveOverhang,
+      z: p.z + (dz / d) * eaveOverhang,
+    };
+  });
+
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const norm = new THREE.Vector3();
+
+  for (let i = 0; i < n; i++) {
+    const a = expanded[i];
+    const b = expanded[(i + 1) % n];
+
+    vA.set(a.x, baseHeight, a.z);
+    vB.set(b.x, baseHeight, b.z);
+    vC.set(cx, baseHeight + peakHeight, cz);
+
+    e1.subVectors(vB, vA);
+    e2.subVectors(vC, vA);
+    norm.crossVectors(e1, e2);
+    const nLen = norm.length();
+    if (nLen < 1e-6) continue;
+    norm.divideScalar(nLen);
+    if (norm.y < 0) {
+      norm.negate();
+      positions.push(vA.x, vA.y, vA.z, vC.x, vC.y, vC.z, vB.x, vB.y, vB.z);
+    } else {
+      positions.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
+    }
+
+    for (let k = 0; k < 3; k++) normals.push(norm.x, norm.y, norm.z);
+    const edgeLen = Math.hypot(b.x - a.x, b.z - a.z);
+    const slopeLen = Math.hypot(
+      peakHeight,
+      Math.hypot((a.x + b.x) * 0.5 - cx, (a.z + b.z) * 0.5 - cz)
+    );
+    uvs.push(0, 0, edgeLen, 0, edgeLen * 0.5, slopeLen);
+  }
+
+  if (positions.length === 0) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geo;
+}
+
+/**
+ * Construye una cornisa/peto ligero en el perímetro superior de edificios de cubierta plana.
+ */
+function buildCorniceGeometry(polygon, baseHeight, corniceH = 0.42, overhang = 0.16) {
+  const pts = signedAreaXZ(polygon) < 0 ? [...polygon].reverse() : polygon;
+  const n = pts.length;
+  if (n < 3 || n > 28) return null;
+
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const y0 = baseHeight - 0.08;
+  const y1 = baseHeight + corniceH;
+
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.2) continue;
+
+    // Normal exterior (en CCW (x, -z), el vector exterior en XZ es (-dz, dx) / len? Comprobar:
+    // en XZ con +X derecha y +Z abajo, CCW en (x,-z) es CW en (x,z), así que la derecha de (dx,dz) es exterior: (dz, -dx))
+    const nx = dz / len;
+    const nz = -dx / len;
+
+    const ax = a.x + nx * overhang;
+    const az = a.z + nz * overhang;
+    const bx = b.x + nx * overhang;
+    const bz = b.z + nz * overhang;
+
+    positions.push(
+      ax, y0, az,
+      bx, y0, bz,
+      bx, y1, bz,
+
+      ax, y0, az,
+      bx, y1, bz,
+      ax, y1, az
+    );
+    for (let k = 0; k < 6; k++) normals.push(nx, 0, nz);
+    uvs.push(0, 0, len, 0, len, 1, 0, 0, len, 1, 0, 1);
+  }
+
+  if (positions.length === 0) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geo;
+}
+
+/**
  * Construye toda la ciudad 3D de Navalcarnero en la escena de Three.js.
  */
 export function buildNavalcarneroCity(scene, mapData) {
   const cityGroup = new THREE.Group();
   cityGroup.name = 'NavalcarneroCity';
 
-  // 1. Suelo base
-  const groundGeo = new THREE.PlaneGeometry(3800, 3800);
+  const mapRadius = Math.max(1200, Number(mapData?.meta?.radius) || 1200);
+
+  // 1. Suelo base adaptado al radio del mapa
+  const groundSize = mapRadius * 2 + 1600;
+  const groundGeo = new THREE.PlaneGeometry(groundSize, groundSize);
   groundGeo.rotateX(-Math.PI / 2);
   const groundMat = createGroundMaterial();
   const groundMesh = new THREE.Mesh(groundGeo, groundMat);
   groundMesh.receiveShadow = true;
   cityGroup.add(groundMesh);
 
-  // 2. Parques, zonas verdes y plazas (incluyendo Plaza de Segovia)
+  // 2. Parques, zonas verdes y plazas (con soporte de huecos)
   const parkGeos = [];
   const plazaGeos = [];
 
   for (const area of mapData.areas || []) {
     if (!area.polygon || area.polygon.length < 3) continue;
     try {
-      const shape = polygonToShape(area.polygon);
+      const { shape } = polygonToShape(area.polygon, area.holes || []);
       const geo = new THREE.ShapeGeometry(shape);
       geo.rotateX(-Math.PI / 2);
       const nonIndexed = geo.index ? geo.toNonIndexed() : geo;
@@ -246,7 +499,7 @@ export function buildNavalcarneroCity(scene, mapData) {
     }
   }
 
-  // Asegurar que la Plaza de Segovia central (0,0) tenga un pavimento cálido emblemático
+  // Asegurar pavimento cálido en el centro de la Plaza de Segovia
   const plazaSegoviaBase = new THREE.CircleGeometry(28, 32);
   plazaSegoviaBase.rotateX(-Math.PI / 2);
   const plazaBaseNI = plazaSegoviaBase.toNonIndexed();
@@ -278,7 +531,12 @@ export function buildNavalcarneroCity(scene, mapData) {
 
   for (const road of mapData.roads || []) {
     const hw = road.highway;
-    const isMain = hw === 'motorway' || hw === 'trunk' || hw === 'primary' || hw === 'secondary' || hw === 'tertiary';
+    const isMain =
+      hw === 'motorway' ||
+      hw === 'trunk' ||
+      hw === 'primary' ||
+      hw === 'secondary' ||
+      hw === 'tertiary';
     const isPed = hw === 'pedestrian' || hw === 'footway' || hw === 'path' || hw === 'cycleway';
 
     const yLevel = isMain ? 0.11 : isPed ? 0.062 : 0.086;
@@ -293,13 +551,12 @@ export function buildNavalcarneroCity(scene, mapData) {
       localRoadGeos.push(geo);
     }
 
-    // Colocar farolas periódicamente en carreteras principales y residenciales cercanas al centro
     if ((isMain || hw === 'residential') && road.points.length >= 2) {
       for (let i = 0; i < road.points.length - 1; i += 2) {
         const a = road.points[i];
         const b = road.points[i + 1];
         const distFromCenter = Math.hypot(a.x, a.z);
-        if (distFromCenter > 650) continue;
+        if (distFromCenter > 850) continue;
         const dx = b.x - a.x;
         const dz = b.z - a.z;
         const segLen = Math.hypot(dx, dz);
@@ -341,86 +598,54 @@ export function buildNavalcarneroCity(scene, mapData) {
   const roofMaterial = createRoofMaterial();
   const flatRoofMaterial = createFlatRoofMaterial();
   const industrialFacadeMaterial = createIndustrialFacadeMaterial();
+  const corniceMaterial = new THREE.MeshStandardMaterial({
+    color: '#c9c0b1',
+    roughness: 0.86,
+    metalness: 0.04,
+  });
   const landmarkData = buildLandmarks(scene, mapData, roofMaterial);
 
-  // 5. Edificios 3D con THREE.ExtrudeGeometry agrupados por tipo/paleta + tejados a cuatro aguas en casco histórico
+  // 5. Edificios 3D agrupados por paleta/material + soporte de huecos/patios + cubiertas inclinadas y cornisas
   const facadeMaterials = FACADE_PALETTES.map((pal, idx) => createFacadeMaterial(pal, idx + 1));
 
   const wallBuckets = FACADE_PALETTES.map(() => []);
   const industrialWallGeos = [];
   const roofGeos = [];
   const flatRoofGeos = [];
+  const corniceGeos = [];
   const colliders = [];
 
   const plazaCenter = landmarkData.plazaCenter || { x: -65.9, z: 9.4 };
 
-  /**
-   * Construye un tejado inclinado a cuatro aguas con alero sobresaliente (0.3m) para edificios históricos/residenciales.
-   */
-  function buildPitchedRoofGeometry(polygon, baseHeight, peakHeight, cx, cz) {
-    const pts = signedAreaXZ(polygon) < 0 ? [...polygon].reverse() : polygon;
-    const n = pts.length;
-    if (n < 3 || n > 14) return null;
-
-    const positions = [];
-    const normals = [];
-    const uvs = [];
-    const eaveOverhang = 0.32;
-
-    const expanded = pts.map((p) => {
-      const dx = p.x - cx;
-      const dz = p.z - cz;
-      const d = Math.hypot(dx, dz) || 1;
-      return {
-        x: p.x + (dx / d) * eaveOverhang,
-        z: p.z + (dz / d) * eaveOverhang,
-      };
-    });
-
-    const vA = new THREE.Vector3();
-    const vB = new THREE.Vector3();
-    const vC = new THREE.Vector3();
-    const e1 = new THREE.Vector3();
-    const e2 = new THREE.Vector3();
-    const norm = new THREE.Vector3();
-
-    for (let i = 0; i < n; i++) {
-      const a = expanded[i];
-      const b = expanded[(i + 1) % n];
-
-      // Triángulo con normal hacia arriba/afuera
-      vA.set(a.x, baseHeight, a.z);
-      vB.set(b.x, baseHeight, b.z);
-      vC.set(cx, baseHeight + peakHeight, cz);
-
-      e1.subVectors(vB, vA);
-      e2.subVectors(vC, vA);
-      norm.crossVectors(e1, e2).normalize();
-      if (norm.y < 0) {
-        // Invertir orden para asegurar normal hacia afuera/arriba
-        norm.negate();
-        positions.push(vA.x, vA.y, vA.z, vC.x, vC.y, vC.z, vB.x, vB.y, vB.z);
-      } else {
-        positions.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
-      }
-
-      for (let k = 0; k < 3; k++) normals.push(norm.x, norm.y, norm.z);
-      const edgeLen = Math.hypot(b.x - a.x, b.z - a.z);
-      const slopeLen = Math.hypot(peakHeight, Math.hypot((a.x + b.x) * 0.5 - cx, (a.z + b.z) * 0.5 - cz));
-      uvs.push(0, 0, edgeLen, 0, edgeLen * 0.5, slopeLen);
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    return geo;
-  }
+  const audit = {
+    inputBuildings: (mapData.buildings || []).length,
+    validGeometry: 0,
+    discardedGeometry: 0,
+    discardReasons: {
+      tooFewVertices: 0,
+      tinyArea: 0,
+      extrusionError: 0,
+    },
+    replacedByLandmarks: 0,
+    extrudedInThree: 0,
+    holesProcessed: 0,
+    holesFallback: 0,
+    gableRoofs: 0,
+    hippedRoofs: 0,
+    flatRoofs: 0,
+    cornicesAdded: 0,
+    registeredColliders: 0,
+    buildingColliders: 0,
+    extraLandmarkColliders: 0,
+  };
 
   for (const b of mapData.buildings || []) {
-    if (!b.polygon || b.polygon.length < 3) continue;
+    if (!Array.isArray(b.polygon) || b.polygon.length < 3) {
+      audit.discardedGeometry++;
+      audit.discardReasons.tooFewVertices++;
+      continue;
+    }
 
-    // Calcular AABB y centroide
     let minX = Infinity;
     let maxX = -Infinity;
     let minZ = Infinity;
@@ -436,27 +661,45 @@ export function buildNavalcarneroCity(scene, mapData) {
       sumZ += p.z;
     }
 
-    if (maxX - minX < 1.0 && maxZ - minZ < 1.0) continue;
+    const area = Math.abs(signedAreaXZ(b.polygon));
+    const bw = maxX - minX;
+    const bd = maxZ - minZ;
 
-    // Registrar colisión salvo que el monumento use colisiones personalizadas (ej. Plaza de Toros)
+    if (area < 1.0 || (bw < 0.8 && bd < 0.8)) {
+      audit.discardedGeometry++;
+      audit.discardReasons.tinyArea++;
+      continue;
+    }
+
+    audit.validGeometry++;
+
+    // Registrar colisión salvo que el monumento use colisiones personalizadas
     if (!landmarkData.skipColliderBuildingIds.has(b.id)) {
-      colliders.push({
+      const colObj = {
         id: b.id,
         minX,
         maxX,
         minZ,
         maxZ,
         polygon: b.polygon,
-      });
+      };
+      if (Array.isArray(b.holes) && b.holes.length > 0) {
+        colObj.holes = b.holes;
+      }
+      colliders.push(colObj);
+      audit.buildingColliders++;
     }
 
     // Si el edificio fue sustituido por un monumento detallado 3D, no extruir caja genérica
-    if (landmarkData.replacedBuildingIds.has(b.id)) continue;
+    if (landmarkData.replacedBuildingIds.has(b.id)) {
+      audit.replacedByLandmarks++;
+      continue;
+    }
 
+    const height = resolveBuildingHeight(b);
+    const levels = b.levels || Math.max(1, Math.round(height / 3.2));
     const cx = sumX / b.polygon.length;
     const cz = sumZ / b.polygon.length;
-    const bw = maxX - minX;
-    const bd = maxZ - minZ;
     const bType = b.type || 'yes';
     const isIndustrial =
       bType === 'industrial' ||
@@ -468,61 +711,112 @@ export function buildNavalcarneroCity(scene, mapData) {
       bType === 'school' ||
       bType === 'roof';
 
+    const hasHoles = Array.isArray(b.holes) && b.holes.length > 0;
     const distToPlaza = Math.hypot(cx - plazaCenter.x, cz - plazaCenter.z);
     const usePitchedRoof =
       !isIndustrial &&
+      !hasHoles &&
       b.polygon.length <= 12 &&
       Math.max(bw, bd) < 34 &&
-      (distToPlaza < 600 || bType === 'house' || bType === 'detached' || bType === 'terrace' || (b.levels || 2) <= 3);
+      (distToPlaza < 650 ||
+        bType === 'house' ||
+        bType === 'detached' ||
+        bType === 'terrace' ||
+        levels <= 3);
+
+    let extrudeGeo = null;
+    let holesUsed = 0;
 
     try {
-      const shape = polygonToShape(b.polygon);
-      const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
-        depth: b.height,
+      const { shape, holesAdded } = polygonToShape(b.polygon, b.holes || []);
+      holesUsed = holesAdded;
+      extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+        depth: height,
         bevelEnabled: false,
         steps: 1,
       });
-      extrudeGeo.rotateX(-Math.PI / 2);
-
-      // Grupo 0 = tapas superior/inferior, Grupo 1 = paredes laterales
-      const capGeo = extractGroupGeometry(extrudeGeo, 0);
-      const sideGeo = extractGroupGeometry(extrudeGeo, 1);
-      extrudeGeo.dispose();
-
-      if (isIndustrial) {
-        if (sideGeo) industrialWallGeos.push(sideGeo);
-        if (capGeo) flatRoofGeos.push(capGeo);
-      } else {
-        const paletteIndex = Math.abs(b.id) % facadeMaterials.length;
-        if (sideGeo) wallBuckets[paletteIndex].push(sideGeo);
-
-        if (usePitchedRoof) {
-          const peakH = Math.min(3.2, Math.max(1.3, Math.min(bw, bd) * 0.2));
-          const pitched = buildPitchedRoofGeometry(b.polygon, b.height, peakH, cx, cz);
-          if (pitched) {
-            roofGeos.push(pitched);
-            if (capGeo) capGeo.dispose();
-          } else if (capGeo) {
-            roofGeos.push(capGeo);
-          }
-        } else if (capGeo) {
-          // Bloques modernos más altos: cubierta plana con cornisa sutil o teja
-          if ((b.levels || 3) >= 4) {
-            flatRoofGeos.push(capGeo);
-          } else {
-            roofGeos.push(capGeo);
-          }
+    } catch {
+      // Si un hueco degenerado hace fallar la triangulación, reintentar sin huecos para no perder el edificio
+      if (hasHoles) {
+        try {
+          const { shape } = polygonToShape(b.polygon, []);
+          extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+            depth: height,
+            bevelEnabled: false,
+            steps: 1,
+          });
+          holesUsed = 0;
+          audit.holesFallback++;
+        } catch {
+          extrudeGeo = null;
         }
       }
-    } catch {
-      // Ignorar geometrías inválidas de OSM
+    }
+
+    if (!extrudeGeo) {
+      audit.discardedGeometry++;
+      audit.discardReasons.extrusionError++;
+      continue;
+    }
+
+    extrudeGeo.rotateX(-Math.PI / 2);
+    const capGeo = extractGroupGeometry(extrudeGeo, 0);
+    const sideGeo = extractGroupGeometry(extrudeGeo, 1);
+    extrudeGeo.dispose();
+
+    audit.extrudedInThree++;
+    audit.holesProcessed += holesUsed;
+
+    if (isIndustrial) {
+      if (sideGeo) industrialWallGeos.push(sideGeo);
+      if (capGeo) {
+        flatRoofGeos.push(capGeo);
+        audit.flatRoofs++;
+      }
+    } else {
+      const paletteIndex = hashId(b.id) % facadeMaterials.length;
+      if (sideGeo) wallBuckets[paletteIndex].push(sideGeo);
+
+      if (usePitchedRoof) {
+        const peakH = Math.min(3.1, Math.max(1.25, Math.min(bw, bd) * 0.2));
+        let pitched = null;
+        if (b.polygon.length === 4 && Math.max(bw, bd) / Math.max(1, Math.min(bw, bd)) > 1.2) {
+          pitched = buildGableRoofGeometry(b.polygon, height, peakH);
+          if (pitched) audit.gableRoofs++;
+        }
+        if (!pitched) {
+          pitched = buildPitchedRoofGeometry(b.polygon, height, peakH, cx, cz);
+          if (pitched) audit.hippedRoofs++;
+        }
+        if (pitched) {
+          roofGeos.push(pitched);
+          if (capGeo) capGeo.dispose();
+        } else if (capGeo) {
+          roofGeos.push(capGeo);
+        }
+      } else if (capGeo) {
+        if (levels >= 4 || hasHoles) {
+          flatRoofGeos.push(capGeo);
+          audit.flatRoofs++;
+          // Cornisa/peto perimetral en bloques altos o edificios con patio interior
+          const cornice = buildCorniceGeometry(b.polygon, height, 0.42, 0.14);
+          if (cornice) {
+            corniceGeos.push(cornice);
+            audit.cornicesAdded++;
+          }
+        } else {
+          roofGeos.push(capGeo);
+        }
+      }
     }
   }
 
-  // Añadir colisiones personalizadas de los monumentos (pedestal Plaza de Segovia, anillo Plaza de Toros)
+  // Añadir colisiones personalizadas de los monumentos
   for (const extraCol of landmarkData.extraColliders) {
     colliders.push(extraCol);
+    audit.extraLandmarkColliders++;
   }
+  audit.registeredColliders = colliders.length;
 
   for (let i = 0; i < wallBuckets.length; i++) {
     const bucket = wallBuckets[i];
@@ -562,24 +856,31 @@ export function buildNavalcarneroCity(scene, mapData) {
     cityGroup.add(flatMesh);
   }
 
-  // 5. Farolas instanciadas (se iluminan al atardecer y de noche)
+  if (corniceGeos.length > 0) {
+    const mergedCornice = mergeGeometries(corniceGeos, false);
+    corniceGeos.forEach((g) => g.dispose());
+    const corniceMesh = new THREE.Mesh(mergedCornice, corniceMaterial);
+    corniceMesh.castShadow = true;
+    corniceMesh.receiveShadow = true;
+    cityGroup.add(corniceMesh);
+  }
+
+  // 6. Farolas instanciadas
   const filteredLamps = [];
   const lampCellSeen = new Set();
   for (const pos of lampPositions) {
-    // Espaciar al menos 28 metros entre farolas para rendimiento y estética
     const key = `${Math.round(pos.x / 28)},${Math.round(pos.z / 28)}`;
     if (lampCellSeen.has(key)) continue;
     lampCellSeen.add(key);
     filteredLamps.push(pos);
-    if (filteredLamps.length >= 260) break;
+    if (filteredLamps.length >= 340) break;
   }
 
-  // Añadir 8 farolas decorativas alrededor de la Plaza de Segovia
   for (let i = 0; i < 8; i++) {
     const ang = (i / 8) * Math.PI * 2;
     filteredLamps.push({
-      x: Math.cos(ang) * 20,
-      z: Math.sin(ang) * 20,
+      x: plazaCenter.x + Math.cos(ang) * 19,
+      z: plazaCenter.z + Math.sin(ang) * 19,
     });
   }
 
@@ -614,7 +915,7 @@ export function buildNavalcarneroCity(scene, mapData) {
 
   scene.add(cityGroup);
 
-  const collisionWorld = buildCollisionGrid(colliders, 40);
+  const collisionWorld = buildCollisionGrid(colliders, 40, mapRadius);
 
   const allFacadeEmissive = [...facadeMaterials, ...landmarkData.emissiveTargets.windows];
   const allLampEmissive = [bulbMat, ...landmarkData.emissiveTargets.lamps];
@@ -627,8 +928,9 @@ export function buildNavalcarneroCity(scene, mapData) {
     collisionWorld,
     landmarks: landmarkData.landmarks,
     plazaCenter,
+    audit,
     stats: {
-      buildings: colliders.length,
+      buildings: audit.extrudedInThree + landmarkData.landmarks.length,
       roads: (mapData.roads || []).length,
       areas: (mapData.areas || []).length,
       lamps: filteredLamps.length,

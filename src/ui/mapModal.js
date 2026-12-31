@@ -118,8 +118,8 @@ export function createMapModal({
   const distanceText = overlay.querySelector('#map-distance-text');
 
   // --- Pre-renderizar la cartografía en un canvas offscreen de alta resolución ---
-  const worldHalf = 1300;
-  const offSize = 2200;
+  const worldHalf = Math.max(1300, (Number(mapData?.meta?.radius) || 1200) + 100);
+  const offSize = 2400;
   const offScale = offSize / (worldHalf * 2);
 
   const offCanvas = document.createElement('canvas');
@@ -184,7 +184,7 @@ export function createMapModal({
     octx.stroke();
   }
 
-  // 3. Edificios
+  // 3. Edificios (con patios/huecos)
   octx.fillStyle = '#252c38';
   octx.strokeStyle = '#181d26';
   octx.lineWidth = 0.7;
@@ -196,7 +196,17 @@ export function createMapModal({
       octx.lineTo(toOffX(b.polygon[i].x), toOffY(b.polygon[i].z));
     }
     octx.closePath();
-    octx.fill();
+    if (Array.isArray(b.holes)) {
+      for (const h of b.holes) {
+        if (!h || h.length < 3) continue;
+        octx.moveTo(toOffX(h[0].x), toOffY(h[0].z));
+        for (let i = 1; i < h.length; i++) {
+          octx.lineTo(toOffX(h[i].x), toOffY(h[i].z));
+        }
+        octx.closePath();
+      }
+    }
+    octx.fill('evenodd');
     octx.stroke();
   }
 

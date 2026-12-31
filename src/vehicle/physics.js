@@ -64,7 +64,31 @@ export function resolveCircleVsBuilding(cx, cz, radius, building) {
     }
   }
 
-  const inside = pointInPolygon(cx, cz, poly);
+  let inside = pointInPolygon(cx, cz, poly);
+
+  // Si el edificio tiene patios/huecos interiores, estar dentro de un hueco significa estar fuera del muro
+  if (inside && Array.isArray(building.holes) && building.holes.length > 0) {
+    for (const hole of building.holes) {
+      if (pointInPolygon(cx, cz, hole)) {
+        inside = false;
+        // Comprobar distancia a las aristas del patio para no atravesar sus paredes interiores
+        for (let i = 0, n = hole.length; i < n; i++) {
+          const a = hole[i];
+          const b = hole[(i + 1) % n];
+          const cp = closestPointOnSegment(cx, cz, a.x, a.z, b.x, b.z);
+          const dx = cx - cp.x;
+          const dz = cz - cp.z;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            closestX = cp.x;
+            closestZ = cp.z;
+          }
+        }
+        break;
+      }
+    }
+  }
 
   if (inside) {
     const dist = Math.sqrt(bestDistSq) || 0.001;
@@ -270,10 +294,11 @@ export function createVehiclePhysics(collisionWorld, plazaCenter) {
       }
     }
 
-    // Límite suave del mapa (~1.16 km desde Plaza de Segovia)
+    // Límite suave del mapa adaptado al radio real de mapData
+    const mapBoundary = Math.max(MAP_BOUNDARY, (collisionWorld.mapRadius || 1200) - 40);
     const distFromOrigin = Math.hypot(state.x, state.z);
-    if (distFromOrigin > MAP_BOUNDARY) {
-      const inv = MAP_BOUNDARY / distFromOrigin;
+    if (distFromOrigin > mapBoundary) {
+      const inv = mapBoundary / distFromOrigin;
       state.x *= inv;
       state.z *= inv;
       state.vx *= -0.3;

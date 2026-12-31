@@ -9,7 +9,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "fetch-map": "node scripts/fetch-map.mjs",
-    "enrich-heights": "node scripts/enrich-heights.mjs"
+    "enrich-heights": "node scripts/enrich-heights.mjs",
+    "build-map": "node scripts/build-navalcarnero-data.mjs",
+    "audit-map": "node scripts/audit-map.mjs"
   },
   "dependencies": {
     "three": "^0.172.0"

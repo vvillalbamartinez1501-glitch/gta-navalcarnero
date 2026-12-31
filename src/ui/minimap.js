@@ -9,9 +9,9 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
   const size = canvas.width;
   const half = size / 2;
 
-  // Mapa pre-renderizado de 1400x1400 px cubriendo ±1300m
-  const worldHalf = 1300;
-  const offSize = 1400;
+  // Mapa pre-renderizado adaptado al radio del mapa
+  const worldHalf = Math.max(1300, (Number(mapData?.meta?.radius) || 1200) + 100);
+  const offSize = 1600;
   const scale = offSize / (worldHalf * 2); // px por metro
 
   const offCanvas = document.createElement('canvas');
@@ -56,7 +56,7 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
     octx.stroke();
   }
 
-  // 3. Edificios
+  // 3. Edificios (con soporte de patios/huecos mediante evenodd)
   octx.fillStyle = '#2c3340';
   octx.strokeStyle = '#1f242e';
   octx.lineWidth = 0.6;
@@ -68,7 +68,17 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
       octx.lineTo(toOffX(b.polygon[i].x), toOffY(b.polygon[i].z));
     }
     octx.closePath();
-    octx.fill();
+    if (Array.isArray(b.holes)) {
+      for (const h of b.holes) {
+        if (!h || h.length < 3) continue;
+        octx.moveTo(toOffX(h[0].x), toOffY(h[0].z));
+        for (let i = 1; i < h.length; i++) {
+          octx.lineTo(toOffX(h[i].x), toOffY(h[i].z));
+        }
+        octx.closePath();
+      }
+    }
+    octx.fill('evenodd');
     octx.stroke();
   }
 

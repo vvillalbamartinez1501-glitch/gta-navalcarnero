@@ -708,11 +708,50 @@ function buildPlazaDeToros(group, bullringBuilding, mats, extraColliders) {
   }
 }
 
+function makeRectPoly(cx, cz, halfW, halfD) {
+  return [
+    { x: cx - halfW, z: cz - halfD },
+    { x: cx + halfW, z: cz - halfD },
+    { x: cx + halfW, z: cz + halfD },
+    { x: cx - halfW, z: cz + halfD },
+  ];
+}
+
+function getCatastroRefcat(id) {
+  if (typeof id !== 'string') return null;
+  const m = id.match(/^catb?_([A-Z0-9]+)/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * Encuentra todos los edificios/partes que pertenecen al mismo monumento (por refcat o huella cercana)
+ * para evitar duplicados visuales y colisiones superpuestas con los modelos 3D detallados.
+ */
+function collectMonumentFootprintIds(buildings, anchorBuilding, center, radiusX, radiusZ) {
+  const ids = new Set();
+  const anchorRef = anchorBuilding ? getCatastroRefcat(anchorBuilding.id) : null;
+  if (anchorBuilding) ids.add(anchorBuilding.id);
+
+  for (const b of buildings || []) {
+    if (!Array.isArray(b.polygon) || b.polygon.length < 3) continue;
+    const ref = getCatastroRefcat(b.id);
+    if (anchorRef && ref && ref === anchorRef) {
+      ids.add(b.id);
+      continue;
+    }
+    const info = getPolyBounds(b.polygon);
+    if (Math.abs(info.cx - center.x) <= radiusX && Math.abs(info.cz - center.z) <= radiusZ) {
+      ids.add(b.id);
+    }
+  }
+  return ids;
+}
+
 /**
  * Construye todos los monumentos emblemáticos de Navalcarnero y devuelve:
- *  - `replacedBuildingIds`: IDs de edificios OSM sustituidos por modelos 3D detallados (evita duplicados y z-fighting)
- *  - `skipColliderBuildingIds`: IDs cuya colisión sólida se reemplaza por colisiones huecas/personalizadas (Plaza de Toros)
- *  - `extraColliders`: colisiones adicionales (pedestal de la Plaza de Segovia, anillo hueco de la Plaza de Toros)
+ *  - `replacedBuildingIds`: IDs de edificios/partes sustituidos por modelos 3D detallados (evita duplicados y z-fighting)
+ *  - `skipColliderBuildingIds`: IDs cuya colisión original se reemplaza por colisiones exactas del monumento
+ *  - `extraColliders`: colisiones limpias de los monumentos (pedestal Plaza de Segovia, Iglesia, Ayuntamiento, anillo hueco Plaza de Toros)
  *  - `emissiveTargets`: materiales de ventanas/farolas para el ciclo Día/Atardecer/Noche
  *  - `landmarks`: registro normalizado de hitos para el minimapa y el HUD
  */
@@ -739,50 +778,100 @@ export function buildLandmarks(scene, mapData, roofMaterial) {
   const skipColliderBuildingIds = new Set();
   const extraColliders = [];
   const emissiveTargets = { windows: [], lamps: [] };
+  const buildings = mapData.buildings || [];
 
   // Localizar elementos en mapData
   const plazaArea = (mapData.areas || []).find((a) => a.name && /plaza de segovia/i.test(a.name));
   const plazaBounds = plazaArea ? getPolyBounds(plazaArea.polygon) : { cx: -65.9, cz: 9.4 };
 
-  // Iglesia de Ntra. Sra. de la Asunción (iglesia más cercana a Plaza de Segovia)
+  // 1. Plaza de Segovia (evitar cualquier resto residual sobre la fuente central)
+  for (const b of buildings) {
+    if (!Array.isArray(b.polygon) || b.polygon.length < 3) continue;
+    const info = getPolyBounds(b.polygon);
+    if (Math.hypot(info.cx - plazaBounds.cx, info.cz - plazaBounds.cz) < 8) {
+      replacedBuildingIds.add(b.id);
+      skipColliderBuildingIds.add(b.id);
+    }
+  }
+  buildPlazaDeSegovia(landmarkGroup, plazaArea, mats, extraColliders, emissiveTargets);
+
+  // 2. Iglesia de Nuestra Señora de la Asunción (iglesia más cercana a Plaza de Segovia)
   let churchBuilding = null;
   let bestChurchDist = Infinity;
-  for (const b of mapData.buildings || []) {
+  for (const b of buildings) {
     if (b.type === 'church' || (b.name && /asunci[oó]n/i.test(b.name))) {
       const info = getPolyBounds(b.polygon);
       const d = Math.hypot(info.cx - plazaBounds.cx, info.cz - plazaBounds.cz);
-      if (d < bestChurchDist) {
+      if (d < bestChurchDist && d < 260) {
         bestChurchDist = d;
         churchBuilding = b;
       }
     }
   }
+  const churchBounds = churchBuilding
+    ? getPolyBounds(churchBuilding.polygon)
+    : { cx: -86.2, cz: -81.7, width: 48, depth: 30 };
 
-  const aytoBuilding = (mapData.buildings || []).find(
-    (b) => b.name && /ayuntamiento/i.test(b.name)
+  const churchIds = collectMonumentFootprintIds(
+    buildings,
+    churchBuilding,
+    { x: churchBounds.cx, z: churchBounds.cz },
+    24,
+    17
+  );
+  for (const id of churchIds) {
+    replacedBuildingIds.add(id);
+    skipColliderBuildingIds.add(id);
+  }
+  buildIglesiaAsuncion(landmarkGroup, churchBuilding, mats, emissiveTargets);
+  extraColliders.push(
+    makeColliderFromPoly(-90101, makeRectPoly(churchBounds.cx, churchBounds.cz, 21.5, 13.5))
   );
 
-  const bullringBuilding = (mapData.buildings || []).find(
+  // 3. Ayuntamiento de Navalcarnero
+  const aytoBuilding = buildings.find((b) => b.name && /ayuntamiento/i.test(b.name));
+  const aytoBounds = aytoBuilding
+    ? getPolyBounds(aytoBuilding.polygon)
+    : { cx: -138.3, cz: -352.9, width: 42, depth: 24 };
+
+  const aytoIds = collectMonumentFootprintIds(
+    buildings,
+    aytoBuilding,
+    { x: aytoBounds.cx, z: aytoBounds.cz },
+    22,
+    14
+  );
+  for (const id of aytoIds) {
+    replacedBuildingIds.add(id);
+    skipColliderBuildingIds.add(id);
+  }
+  buildAyuntamiento(landmarkGroup, aytoBuilding, mats, emissiveTargets);
+  const aytoW = Math.min(44, Math.max(26, aytoBounds.width * 0.58));
+  const aytoD = Math.min(22, Math.max(15, aytoBounds.depth * 0.34));
+  extraColliders.push(
+    makeColliderFromPoly(-90102, makeRectPoly(aytoBounds.cx, aytoBounds.cz, aytoW * 0.5 + 0.4, aytoD * 0.5 + 1.8))
+  );
+
+  // 4. Plaza de Toros Félix Colomo
+  const bullringBuilding = buildings.find(
     (b) =>
       b.type === 'stadium' ||
       (b.name && /f[eé]lix colomo|plaza de tor/i.test(b.name))
   );
+  const bullringBounds = bullringBuilding
+    ? getPolyBounds(bullringBuilding.polygon)
+    : { cx: 590.5, cz: -222.4, width: 108, depth: 102 };
 
-  // 1. Plaza de Segovia
-  buildPlazaDeSegovia(landmarkGroup, plazaArea, mats, extraColliders, emissiveTargets);
-
-  // 2. Iglesia de Nuestra Señora de la Asunción
-  if (churchBuilding) replacedBuildingIds.add(churchBuilding.id);
-  buildIglesiaAsuncion(landmarkGroup, churchBuilding, mats, emissiveTargets);
-
-  // 3. Ayuntamiento de Navalcarnero
-  if (aytoBuilding) replacedBuildingIds.add(aytoBuilding.id);
-  buildAyuntamiento(landmarkGroup, aytoBuilding, mats, emissiveTargets);
-
-  // 4. Plaza de Toros Félix Colomo
-  if (bullringBuilding) {
-    replacedBuildingIds.add(bullringBuilding.id);
-    skipColliderBuildingIds.add(bullringBuilding.id);
+  const bullringIds = collectMonumentFootprintIds(
+    buildings,
+    bullringBuilding,
+    { x: bullringBounds.cx, z: bullringBounds.cz },
+    56,
+    56
+  );
+  for (const id of bullringIds) {
+    replacedBuildingIds.add(id);
+    skipColliderBuildingIds.add(id);
   }
   buildPlazaDeToros(landmarkGroup, bullringBuilding, mats, extraColliders);
 
@@ -801,42 +890,30 @@ export function buildLandmarks(scene, mapData, roofMaterial) {
             z: Number(plazaBounds.cz.toFixed(1)),
             radius: 42,
           },
-          ...(churchBuilding
-            ? [
-                {
-                  id: 'iglesia-asuncion',
-                  name: 'Iglesia de Ntra. Sra. de la Asunción',
-                  subtitle: 'Torre campanario y nave del s. XVI',
-                  x: Number(getPolyBounds(churchBuilding.polygon).cx.toFixed(1)),
-                  z: Number(getPolyBounds(churchBuilding.polygon).cz.toFixed(1)),
-                  radius: 45,
-                },
-              ]
-            : []),
-          ...(aytoBuilding
-            ? [
-                {
-                  id: 'ayuntamiento',
-                  name: 'Ayuntamiento de Navalcarnero',
-                  subtitle: 'Casa Consistorial',
-                  x: Number(getPolyBounds(aytoBuilding.polygon).cx.toFixed(1)),
-                  z: Number(getPolyBounds(aytoBuilding.polygon).cz.toFixed(1)),
-                  radius: 46,
-                },
-              ]
-            : []),
-          ...(bullringBuilding
-            ? [
-                {
-                  id: 'plaza-toros',
-                  name: 'Plaza de Toros Félix Colomo',
-                  subtitle: 'Coso taurino de Navalcarnero',
-                  x: Number(getPolyBounds(bullringBuilding.polygon).cx.toFixed(1)),
-                  z: Number(getPolyBounds(bullringBuilding.polygon).cz.toFixed(1)),
-                  radius: 68,
-                },
-              ]
-            : []),
+          {
+            id: 'iglesia-asuncion',
+            name: 'Iglesia de Ntra. Sra. de la Asunción',
+            subtitle: 'Torre campanario y nave del s. XVI',
+            x: Number(churchBounds.cx.toFixed(1)),
+            z: Number(churchBounds.cz.toFixed(1)),
+            radius: 45,
+          },
+          {
+            id: 'ayuntamiento',
+            name: 'Ayuntamiento de Navalcarnero',
+            subtitle: 'Casa Consistorial',
+            x: Number(aytoBounds.cx.toFixed(1)),
+            z: Number(aytoBounds.cz.toFixed(1)),
+            radius: 46,
+          },
+          {
+            id: 'plaza-toros',
+            name: 'Plaza de Toros Félix Colomo',
+            subtitle: 'Coso taurino de Navalcarnero',
+            x: Number(bullringBounds.cx.toFixed(1)),
+            z: Number(bullringBounds.cz.toFixed(1)),
+            radius: 68,
+          },
         ];
 
   return {

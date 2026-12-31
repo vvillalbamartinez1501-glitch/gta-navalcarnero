@@ -10,6 +10,7 @@ export function createHUD({
   onToggleMap,
   onToggleSearch,
   onClearWaypoint,
+  onInteract,
 }) {
   const loadingScreen = document.getElementById('loading-screen');
   const loadingStatus = document.getElementById('loading-status');
@@ -40,7 +41,21 @@ export function createHUD({
   const clearWaypointBtn = document.getElementById('clear-waypoint-btn');
   const touchHandbrakeBtn = document.querySelector('.touch-handbrake');
 
+  const interactionPromptBtn = document.getElementById('interaction-prompt-btn');
+  const interactionPromptText = document.getElementById('interaction-prompt-text');
+  const dialogueBox = document.getElementById('dialogue-box');
+  const dialogueRole = document.getElementById('dialogue-role');
+  const dialogueSpeaker = document.getElementById('dialogue-speaker');
+  const dialogueText = document.getElementById('dialogue-text');
+  const dialoguePage = document.getElementById('dialogue-page');
+  const dialogueNextBtn = document.getElementById('dialogue-next-btn');
+  const dialogueCloseBtn = document.getElementById('dialogue-close-btn');
+
   let controlsLocked = false;
+  let currentPrompt = null;
+  let dialogueState = null;
+  let inInteriorMode = false;
+  let interiorTitle = '';
 
   // Selector de hora del día
   for (const btn of timeButtons) {
@@ -74,6 +89,73 @@ export function createHUD({
   });
   vehicleActionBtn?.addEventListener('click', () => onToggleVehicle?.());
   clearWaypointBtn?.addEventListener('click', () => onClearWaypoint?.());
+  interactionPromptBtn?.addEventListener('click', () => onInteract?.());
+  dialogueNextBtn?.addEventListener('click', () => advanceDialogue());
+  dialogueCloseBtn?.addEventListener('click', () => closeDialogue());
+
+  function setInteractionPrompt(prompt) {
+    currentPrompt = prompt || null;
+    if (!interactionPromptBtn || !interactionPromptText) return;
+    if (!currentPrompt || dialogueState) {
+      interactionPromptBtn.classList.add('hidden');
+      return;
+    }
+    interactionPromptText.textContent = currentPrompt.label || 'Interactuar';
+    interactionPromptBtn.classList.remove('hidden', 'type-interior', 'type-npc', 'type-info');
+    interactionPromptBtn.classList.add(`type-${currentPrompt.type || 'info'}`);
+  }
+
+  function renderDialogue() {
+    if (!dialogueBox || !dialogueState) return;
+    const { speaker, role, lines, index } = dialogueState;
+    if (dialogueRole) dialogueRole.textContent = role || 'NAVALCARNERO';
+    if (dialogueSpeaker) dialogueSpeaker.textContent = speaker || 'Información';
+    if (dialogueText) dialogueText.textContent = lines[index] || '';
+    if (dialoguePage) dialoguePage.textContent = `${index + 1} / ${lines.length}`;
+    if (dialogueNextBtn) {
+      const isLast = index >= lines.length - 1;
+      dialogueNextBtn.innerHTML = isLast ? 'Cerrar <kbd>E</kbd>' : 'Siguiente <kbd>E</kbd>';
+    }
+    dialogueBox.classList.remove('hidden');
+    interactionPromptBtn?.classList.add('hidden');
+  }
+
+  function openDialogue({ speaker, role, lines }) {
+    const safeLines = Array.isArray(lines) && lines.length > 0 ? lines : [String(lines || '')];
+    dialogueState = { speaker, role, lines: safeLines, index: 0 };
+    clearInputs();
+    renderDialogue();
+  }
+
+  function advanceDialogue() {
+    if (!dialogueState) return;
+    if (dialogueState.index < dialogueState.lines.length - 1) {
+      dialogueState.index += 1;
+      renderDialogue();
+    } else {
+      closeDialogue();
+    }
+  }
+
+  function closeDialogue() {
+    if (!dialogueState) return;
+    dialogueState = null;
+    dialogueBox?.classList.add('hidden');
+    setInteractionPrompt(currentPrompt);
+  }
+
+  function isDialogueOpen() {
+    return Boolean(dialogueState);
+  }
+
+  function setInteriorMode(inInterior, title = '') {
+    inInteriorMode = Boolean(inInterior);
+    interiorTitle = title || '';
+    hudRoot?.classList.toggle('in-interior', inInteriorMode);
+    if (inInteriorMode && locationLabel) {
+      locationLabel.textContent = `${interiorTitle} · Interior`;
+    }
+  }
 
   // Estado de entrada (teclado + táctil combinados)
   const keyboard = {
@@ -138,6 +220,21 @@ export function createHUD({
       return;
     }
 
+    // Si hay un diálogo abierto, E/Espacio/Enter avanzan y bloquean movimiento
+    if (dialogueState) {
+      if (down && !e.repeat) {
+        if (code === 'KeyE' || code === 'Space' || code === 'Enter') {
+          e.preventDefault();
+          advanceDialogue();
+        } else if (code === 'Escape') {
+          e.preventDefault();
+          closeDialogue();
+        }
+      }
+      if (!down) clearInputs();
+      return;
+    }
+
     if (code === 'KeyW' || code === 'ArrowUp') {
       keyboard.forward = down;
       if (down) e.preventDefault();
@@ -155,7 +252,13 @@ export function createHUD({
       e.preventDefault();
     } else if (code === 'ShiftLeft' || code === 'ShiftRight') {
       keyboard.sprint = down;
-    } else if ((code === 'KeyE' || code === 'KeyF') && down && !e.repeat) {
+    } else if (code === 'KeyE' && down && !e.repeat) {
+      if (currentPrompt) {
+        onInteract?.();
+      } else {
+        onToggleVehicle?.();
+      }
+    } else if (code === 'KeyF' && down && !e.repeat) {
       onToggleVehicle?.();
     } else if (code === 'KeyR' && down && !e.repeat) {
       onRespawn?.();
@@ -208,7 +311,7 @@ export function createHUD({
   }
 
   function getInput() {
-    if (controlsLocked) {
+    if (controlsLocked || dialogueState) {
       return {
         forward: false,
         backward: false,
@@ -306,14 +409,18 @@ export function createHUD({
       touchHandbrakeBtn.textContent = isOnFoot ? 'SALTAR' : 'DRIFT';
     }
 
-    // Botón flotante para subir/bajar del coche
+    // Botón flotante para subir/bajar del coche (oculto en interiores o durante diálogos)
     if (vehicleActionBtn) {
-      if (!isOnFoot) {
+      if (inInteriorMode || dialogueState) {
+        vehicleActionBtn.classList.add('hidden');
+      } else if (!isOnFoot) {
         vehicleActionBtn.classList.remove('hidden');
         vehicleActionBtn.innerHTML = 'Bajar del coche <kbd>E</kbd>';
       } else if (nearCar) {
         vehicleActionBtn.classList.remove('hidden');
-        vehicleActionBtn.innerHTML = 'Subir al coche <kbd>E</kbd>';
+        vehicleActionBtn.innerHTML = currentPrompt
+          ? 'Subir al coche <kbd>F</kbd>'
+          : 'Subir al coche <kbd>E</kbd>';
       } else {
         vehicleActionBtn.classList.add('hidden');
       }
@@ -331,7 +438,7 @@ export function createHUD({
     }
 
     streetCheckTimer += dt;
-    if (streetCheckTimer > 0.35 && locationLabel) {
+    if (!inInteriorMode && streetCheckTimer > 0.35 && locationLabel) {
       streetCheckTimer = 0;
 
       // Comprobar proximidad a monumentos emblemáticos
@@ -378,6 +485,12 @@ export function createHUD({
     setActiveTimeButton,
     setMapData,
     showToast,
+    setInteractionPrompt,
+    openDialogue,
+    advanceDialogue,
+    closeDialogue,
+    isDialogueOpen,
+    setInteriorMode,
     update,
   };
 }
