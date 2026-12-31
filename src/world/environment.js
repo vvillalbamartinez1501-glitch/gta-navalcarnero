@@ -133,7 +133,7 @@ export function createEnvironment(scene, renderer) {
   let currentMode = 'day';
   let currentSunOffset = TIME_PRESETS.day.sunOffset.clone();
 
-  function setTimeOfDay(mode, cityAssets = null, car = null) {
+  function setTimeOfDay(mode, cityAssets = null, car = null, scooter = null) {
     const preset = TIME_PRESETS[mode] || TIME_PRESETS.day;
     currentMode = mode;
 
@@ -169,6 +169,9 @@ export function createEnvironment(scene, renderer) {
 
     if (car) {
       car.setHeadlights(preset.headlightsOn);
+    }
+    if (scooter) {
+      scooter.setHeadlights(preset.headlightsOn);
     }
   }
 

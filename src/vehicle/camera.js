@@ -52,6 +52,15 @@ export function createFollowCamera(camera, domElement, options = {}) {
   const maxFootPitch = 0.95;
   let footYaw = 0;
 
+  // Parámetros modo patinete eléctrico (intermedio entre a pie y coche)
+  let scooterDistance = 6.2;
+  const minScooterDistance = 4.0;
+  const maxScooterDistance = 12.5;
+  let scooterPitch = 0.3;
+  const minScooterPitch = 0.1;
+  const maxScooterPitch = 0.98;
+  let scooterYaw = 0;
+
   // Sensibilidad configurable en caliente
   let sensScale = 1;
 
@@ -113,6 +122,9 @@ export function createFollowCamera(camera, domElement, options = {}) {
     if (mode === 'foot') {
       footYaw -= dx * sensX;
       footPitch = THREE.MathUtils.clamp(footPitch + dy * sensY, minFootPitch, maxFootPitch);
+    } else if (mode === 'scooter') {
+      scooterYaw -= dx * sensX;
+      scooterPitch = THREE.MathUtils.clamp(scooterPitch + dy * sensY, minScooterPitch, maxScooterPitch);
     } else {
       orbitYawOffset -= dx * sensX;
       pitch = THREE.MathUtils.clamp(pitch + dy * sensY, minPitch, maxPitch);
@@ -189,6 +201,12 @@ export function createFollowCamera(camera, domElement, options = {}) {
         minFootDistance,
         maxFootDistance
       );
+    } else if (mode === 'scooter') {
+      scooterDistance = THREE.MathUtils.clamp(
+        scooterDistance + e.deltaY * 0.007,
+        minScooterDistance,
+        maxScooterDistance
+      );
     } else {
       distance = THREE.MathUtils.clamp(distance + e.deltaY * 0.01, minDistance, maxDistance);
     }
@@ -238,8 +256,9 @@ export function createFollowCamera(camera, domElement, options = {}) {
 
     const dx = THREE.MathUtils.clamp(e.movementX || 0, -maxMouseDelta, maxMouseDelta);
     const dy = THREE.MathUtils.clamp(e.movementY || 0, -maxMouseDelta, maxMouseDelta);
-    const sx = (mode === 'foot' ? footSensitivityX : carSensitivityX) * sensScale;
-    const sy = (mode === 'foot' ? footSensitivityY : carSensitivityY) * sensScale;
+    const freeLook = mode === 'foot' || mode === 'scooter';
+    const sx = (freeLook ? footSensitivityX : carSensitivityX) * sensScale;
+    const sy = (freeLook ? footSensitivityY : carSensitivityY) * sensScale;
     applyLookDelta(dx, dy, sx, sy);
   }
 
@@ -272,8 +291,9 @@ export function createFollowCamera(camera, domElement, options = {}) {
     lastMouseX = e.clientX;
     lastMouseY = e.clientY;
 
-    const sx = (mode === 'foot' ? footSensitivityX : carSensitivityX) * sensScale;
-    const sy = (mode === 'foot' ? footSensitivityY : carSensitivityY) * sensScale;
+    const freeLook = mode === 'foot' || mode === 'scooter';
+    const sx = (freeLook ? footSensitivityX : carSensitivityX) * sensScale;
+    const sy = (freeLook ? footSensitivityY : carSensitivityY) * sensScale;
     applyLookDelta(dx, dy, sx, sy);
   }
 
@@ -326,8 +346,9 @@ export function createFollowCamera(camera, domElement, options = {}) {
     lastTouchX = matchedTouch.clientX;
     lastTouchY = matchedTouch.clientY;
 
-    const sx = mode === 'foot' ? touchFootSensitivityX : touchCarSensitivityX;
-    const sy = mode === 'foot' ? touchFootSensitivityY : touchCarSensitivityY;
+    const freeLook = mode === 'foot' || mode === 'scooter';
+    const sx = freeLook ? touchFootSensitivityX : touchCarSensitivityX;
+    const sy = freeLook ? touchFootSensitivityY : touchCarSensitivityY;
     applyLookDelta(dx, dy, sx, sy);
   }
 
@@ -361,9 +382,11 @@ export function createFollowCamera(camera, domElement, options = {}) {
 
   function setMode(nextMode, targetState) {
     if (nextMode === mode) return;
+    const currentYaw = getYaw(targetState);
     if (nextMode === 'foot') {
-      // Conservar orientación actual de la cámara al bajar del coche
-      footYaw = (targetState?.heading || 0) + orbitYawOffset;
+      footYaw = currentYaw;
+    } else if (nextMode === 'scooter') {
+      scooterYaw = currentYaw;
     } else {
       orbitYawOffset = 0;
     }
@@ -377,6 +400,7 @@ export function createFollowCamera(camera, domElement, options = {}) {
 
   function getYaw(targetState) {
     if (mode === 'foot') return footYaw;
+    if (mode === 'scooter') return scooterYaw;
     return (targetState?.heading || 0) + orbitYawOffset;
   }
 
@@ -401,6 +425,20 @@ export function createFollowCamera(camera, domElement, options = {}) {
         state.x - Math.sin(footYaw) * 0.9,
         1.48 + (state.y || 0) * 0.6,
         state.z - Math.cos(footYaw) * 0.9
+      );
+    } else if (mode === 'scooter') {
+      scooterYaw = state.heading || 0;
+      const horiz = Math.cos(scooterPitch) * scooterDistance;
+      const vert = Math.sin(scooterPitch) * scooterDistance + 1.6 + (state.y || 0) * 0.55;
+      currentPos.set(
+        state.x + Math.sin(scooterYaw) * horiz,
+        vert,
+        state.z + Math.cos(scooterYaw) * horiz
+      );
+      currentLookAt.set(
+        state.x - Math.sin(scooterYaw) * 1.6,
+        1.55 + (state.y || 0) * 0.55,
+        state.z - Math.cos(scooterYaw) * 1.6
       );
     } else {
       const yaw = (state.heading || 0) + orbitYawOffset;
@@ -457,6 +495,41 @@ export function createFollowCamera(camera, domElement, options = {}) {
       camera.lookAt(currentLookAt);
 
       const targetFov = state.running ? 62 : 56;
+      if (Math.abs(camera.fov - targetFov) > 0.05) {
+        camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(1, step * 6));
+        camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
+    if (mode === 'scooter') {
+      const speedRatio = THREE.MathUtils.clamp((state.speedKmh || 0) / 72, 0, 1);
+      const dynamicDist = scooterDistance + speedRatio * 1.15;
+      const horiz = Math.cos(scooterPitch) * dynamicDist;
+      const vert = Math.sin(scooterPitch) * dynamicDist + 1.6 + (state.y || 0) * 0.55;
+
+      desiredPos.set(
+        state.x + Math.sin(scooterYaw) * horiz,
+        vert,
+        state.z + Math.cos(scooterYaw) * horiz
+      );
+
+      const lookAhead = 1.6 + speedRatio * 1.4;
+      desiredLookAt.set(
+        state.x - Math.sin(scooterYaw) * lookAhead,
+        1.55 + (state.y || 0) * 0.55,
+        state.z - Math.cos(scooterYaw) * lookAhead
+      );
+
+      const posLerp = 1 - Math.exp(-8.0 * step);
+      const lookLerp = 1 - Math.exp(-11.5 * step);
+      currentPos.lerp(desiredPos, posLerp);
+      currentLookAt.lerp(desiredLookAt, lookLerp);
+
+      camera.position.copy(currentPos);
+      camera.lookAt(currentLookAt);
+
+      const targetFov = 58 + speedRatio * 8 + (state.boosting ? 2 : 0);
       if (Math.abs(camera.fov - targetFov) > 0.05) {
         camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(1, step * 6));
         camera.updateProjectionMatrix();

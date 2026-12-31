@@ -182,6 +182,40 @@ export function createCharacter(scene) {
     const isRunning = Boolean(state.running && isMoving);
     const airborne = !state.grounded;
 
+    // Pose específica sobre el patinete eléctrico (pies sobre la tabla, manos en el manillar)
+    if (state.onScooter) {
+      shadowDisc.visible = false;
+      const steer = THREE.MathUtils.clamp(state.steerAngle || 0, -1, 1);
+      const speedNorm = Math.min(1, speed / 15);
+      const leanRoll = steer * speedNorm * 0.14;
+      const boostLean = state.boosting ? -0.14 : state.braking ? 0.08 : -0.05;
+
+      bodyRig.position.y = (state.y || 0) + 0.19;
+      bodyRig.position.z = THREE.MathUtils.lerp(bodyRig.position.z, 0.11, Math.min(1, step * 14));
+      bodyRig.rotation.z = THREE.MathUtils.lerp(bodyRig.rotation.z, leanRoll, Math.min(1, step * 10));
+
+      torsoGroup.rotation.x = THREE.MathUtils.lerp(torsoGroup.rotation.x, boostLean, Math.min(1, step * 10));
+      torsoGroup.rotation.y = THREE.MathUtils.lerp(torsoGroup.rotation.y, -steer * 0.12, Math.min(1, step * 10));
+
+      // Postura escalonada estable sobre la plataforma
+      leftLeg.pivot.rotation.x = THREE.MathUtils.lerp(leftLeg.pivot.rotation.x, 0.18, Math.min(1, step * 12));
+      rightLeg.pivot.rotation.x = THREE.MathUtils.lerp(rightLeg.pivot.rotation.x, -0.15, Math.min(1, step * 12));
+      leftLeg.shinPivot.rotation.x = THREE.MathUtils.lerp(leftLeg.shinPivot.rotation.x, -0.18, Math.min(1, step * 12));
+      rightLeg.shinPivot.rotation.x = THREE.MathUtils.lerp(rightLeg.shinPivot.rotation.x, -0.12, Math.min(1, step * 12));
+
+      // Brazos extendidos hacia adelante sujetando los puños del manillar
+      const armBaseX = state.boosting ? 0.88 : 0.78;
+      leftArm.rotation.x = THREE.MathUtils.lerp(leftArm.rotation.x, armBaseX - steer * 0.14, Math.min(1, step * 14));
+      rightArm.rotation.x = THREE.MathUtils.lerp(rightArm.rotation.x, armBaseX + steer * 0.14, Math.min(1, step * 14));
+      leftArm.rotation.z = THREE.MathUtils.lerp(leftArm.rotation.z, -0.05, Math.min(1, step * 12));
+      rightArm.rotation.z = THREE.MathUtils.lerp(rightArm.rotation.z, 0.05, Math.min(1, step * 12));
+      return;
+    }
+
+    shadowDisc.visible = true;
+    bodyRig.position.z = THREE.MathUtils.lerp(bodyRig.position.z, 0, Math.min(1, step * 14));
+    bodyRig.rotation.z = THREE.MathUtils.lerp(bodyRig.rotation.z, 0, Math.min(1, step * 12));
+
     // Sombra de contacto se atenúa al saltar
     shadowDisc.scale.setScalar(Math.max(0.55, 1 - state.y * 0.25));
     shadowDisc.material.opacity = Math.max(0.1, 0.28 - state.y * 0.12);
@@ -247,9 +281,28 @@ export function createCharacter(scene) {
     }
   }
 
+  function dispose() {
+    const geometries = new Set();
+    const materials = new Set();
+    root.traverse((obj) => {
+      if (obj.geometry) geometries.add(obj.geometry);
+      if (obj.material) {
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => materials.add(m));
+        } else {
+          materials.add(obj.material);
+        }
+      }
+    });
+    for (const g of geometries) g.dispose();
+    for (const m of materials) m.dispose();
+    scene.remove(root);
+  }
+
   return {
     mesh: root,
     setVisible,
     updateVisuals,
+    dispose,
   };
 }

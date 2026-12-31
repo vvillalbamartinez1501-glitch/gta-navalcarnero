@@ -5,6 +5,8 @@ import { buildNavalcarneroCity } from './world/cityBuilder.js';
 import { createEnvironment } from './world/environment.js';
 import { createCar } from './vehicle/car.js';
 import { createVehiclePhysics } from './vehicle/physics.js';
+import { createScooter } from './vehicle/scooter.js';
+import { createScooterPhysics } from './vehicle/scooterPhysics.js';
 import { createFollowCamera } from './vehicle/camera.js';
 import { createCharacter } from './player/character.js';
 import { createPlayerController } from './player/playerController.js';
@@ -48,6 +50,8 @@ async function bootstrap() {
   let cityAssets = null;
   let car = null;
   let physics = null;
+  let scooter = null;
+  let scooterPhysics = null;
   let character = null;
   let playerController = null;
   let followCamera = null;
@@ -58,14 +62,16 @@ async function bootstrap() {
   let npcSystem = null;
   let interiorManager = null;
 
-  // Estado de juego: 'car' (conduciendo) o 'foot' (a pie) y marcador GPS
+  // Estado de juego: 'car' (coche), 'scooter' (patinete eléctrico) o 'foot' (a pie) y marcador GPS
   let mode = 'car';
   let waypoint = null;
 
   const environment = createEnvironment(scene, renderer);
 
   function getExteriorState() {
-    return mode === 'foot' && playerController ? playerController.state : physics.state;
+    if (mode === 'foot' && playerController) return playerController.state;
+    if (mode === 'scooter' && scooterPhysics) return scooterPhysics.state;
+    return physics.state;
   }
 
   function getActiveState() {
@@ -102,6 +108,14 @@ async function bootstrap() {
       character.updateVisuals(playerController.state, 0.016);
       followCamera.snapTo(playerController.state);
       environment.update(character.mesh.position);
+    } else if (mode === 'scooter' && scooterPhysics && scooter) {
+      scooterPhysics.placeAt(x, z, scooterPhysics.state.heading);
+      scooterPhysics.state.mounted = true;
+      scooter.updateVisuals(scooterPhysics.state, 0.016);
+      character.setVisible(true);
+      character.updateVisuals(scooterPhysics.state, 0.016);
+      followCamera.snapTo(scooterPhysics.state);
+      environment.update(scooter.mesh.position);
     } else {
       const safe = playerController.findSafePoint(x, z, 2.2);
       physics.state.x = safe.x;
@@ -117,9 +131,28 @@ async function bootstrap() {
     }
   }
 
+  function dismountScooterToFoot() {
+    if (mode !== 'scooter' || !scooterPhysics || !playerController || !character || !followCamera) return;
+    const pt = scooterPhysics.getDismountPoint();
+    scooterPhysics.state.mounted = false;
+    scooterPhysics.state.vx = 0;
+    scooterPhysics.state.vz = 0;
+    scooterPhysics.state.speed = 0;
+    scooterPhysics.state.speedKmh = 0;
+    scooterPhysics.state.boosting = false;
+    mode = 'foot';
+    playerController.teleportTo(pt.x, pt.z, scooterPhysics.state.heading);
+    playerController.state.active = true;
+    character.setVisible(true);
+    character.updateVisuals(playerController.state, 0.016);
+    scooter?.updateVisuals(scooterPhysics.state, 0.016);
+    followCamera.setMode('foot', playerController.state);
+  }
+
   function toggleVehicleMode() {
     if (!physics || !playerController || !character || !followCamera) return;
     if (interiorManager?.isInside() || interiorManager?.isTransitioning()) return;
+    if (isInteractiveOverlayOpen()) return;
     hud.closeDialogue();
 
     if (mode === 'car') {
@@ -129,6 +162,17 @@ async function bootstrap() {
       character.setVisible(true);
       character.updateVisuals(playerController.state, 0.016);
       followCamera.setMode('foot', physics.state);
+    } else if (mode === 'scooter') {
+      // Si está cerca del coche, pasar directamente al coche; si no, bajar a pie
+      if (scooterPhysics && scooterPhysics.distanceTo(physics.state) <= 4.8) {
+        scooterPhysics.state.mounted = false;
+        mode = 'car';
+        playerController.state.active = false;
+        character.setVisible(false);
+        followCamera.setMode('car', physics.state);
+      } else {
+        dismountScooterToFoot();
+      }
     } else {
       // Subir al coche si está a menos de 4.8 metros
       if (!playerController.isNearCar(physics.state, 4.8)) return;
@@ -139,9 +183,52 @@ async function bootstrap() {
     }
   }
 
+  function toggleScooterMode() {
+    if (!physics || !scooter || !scooterPhysics || !playerController || !character || !followCamera) return;
+    if (interiorManager?.isInside() || interiorManager?.isTransitioning()) return;
+    if (isInteractiveOverlayOpen()) return;
+    hud.closeDialogue();
+
+    if (mode === 'scooter') {
+      dismountScooterToFoot();
+      return;
+    }
+
+    if (mode === 'car') {
+      // Salir del coche directamente al patinete junto a la puerta
+      playerController.placeNearCar(physics.state);
+      scooterPhysics.placeAt(playerController.state.x, playerController.state.z, physics.state.heading);
+      scooterPhysics.state.mounted = true;
+      mode = 'scooter';
+      playerController.state.active = false;
+      character.setVisible(true);
+      scooter.updateVisuals(scooterPhysics.state, 0.016);
+      character.updateVisuals(scooterPhysics.state, 0.016);
+      followCamera.setMode('scooter', scooterPhysics.state);
+      return;
+    }
+
+    // Modo 'foot': subir si está cerca, o invocarlo cómodamente en la posición actual
+    const nearParked = scooterPhysics.isNear(playerController.state, 4.2);
+    if (!nearParked) {
+      scooterPhysics.placeAt(
+        playerController.state.x,
+        playerController.state.z,
+        playerController.state.heading
+      );
+    }
+    scooterPhysics.state.mounted = true;
+    mode = 'scooter';
+    playerController.state.active = false;
+    character.setVisible(true);
+    scooter.updateVisuals(scooterPhysics.state, 0.016);
+    character.updateVisuals(scooterPhysics.state, 0.016);
+    followCamera.setMode('scooter', scooterPhysics.state);
+  }
+
   const hud = createHUD({
     onTimeChange: (timeMode) => {
-      environment.setTimeOfDay(timeMode, cityAssets, car);
+      environment.setTimeOfDay(timeMode, cityAssets, car, scooter);
     },
     onRespawn: () => {
       if (!physics || !followCamera) return;
@@ -149,16 +236,20 @@ async function bootstrap() {
         interiorManager.exit({ playerController, followCamera, immediate: true });
       }
       hud.closeDialogue();
-      if (mode === 'foot') {
+      if (mode !== 'car') {
+        if (scooterPhysics) scooterPhysics.state.mounted = false;
         mode = 'car';
         playerController.state.active = false;
         character.setVisible(false);
         followCamera.setMode('car', physics.state);
       }
       physics.respawn();
+      scooterPhysics?.placeNearCar(physics.state);
+      scooter?.updateVisuals(scooterPhysics.state, 0.016);
       followCamera.snapTo(physics.state);
     },
     onToggleVehicle: toggleVehicleMode,
+    onToggleScooter: toggleScooterMode,
     onInteract: () => {
       if (interiorManager?.isTransitioning()) return;
       if (interiorManager?.isInside()) {
@@ -242,6 +333,9 @@ async function bootstrap() {
 
   car = createCar(scene);
   physics = createVehiclePhysics(cityAssets.collisionWorld, cityAssets.plazaCenter);
+  scooter = createScooter(scene);
+  scooterPhysics = createScooterPhysics(cityAssets.collisionWorld);
+  scooterPhysics.placeNearCar(physics.state);
   character = createCharacter(scene);
   playerController = createPlayerController(cityAssets.collisionWorld);
   followCamera = createFollowCamera(camera, renderer.domElement, {
@@ -257,6 +351,7 @@ async function bootstrap() {
     onStateChange: (nextState, loc) => {
       const inside = nextState === 'interior';
       cityAssets.cityGroup.visible = !inside;
+      scooter?.setVisible(!inside);
       npcSystem?.setVisible(!inside);
       interactionSystem?.setVisible(!inside);
       hud.setInteriorMode(inside, loc?.title || 'Interior');
@@ -290,6 +385,9 @@ async function bootstrap() {
       data: resolvedLoc,
       onInteract: () => {
         if (resolvedLoc.type === 'interior') {
+          if (mode === 'scooter') {
+            dismountScooterToFoot();
+          }
           interiorManager.enter(resolvedLoc, {
             playerState: playerController.state,
             followCamera,
@@ -321,7 +419,8 @@ async function bootstrap() {
     landmarks: cityAssets.landmarks,
     getPlayerState: getExteriorState,
     getCarState: () => physics.state,
-    isOnFoot: () => mode === 'foot',
+    getScooterState: () => scooterPhysics.state,
+    isOnFoot: () => mode !== 'car',
     getWaypoint: () => waypoint,
     onSetWaypoint: (wp) => setWaypoint(wp),
     onClearWaypoint: clearWaypoint,
@@ -346,12 +445,20 @@ async function bootstrap() {
     landmarks: cityAssets.landmarks,
     getMode: () => mode,
     toggleVehicle: toggleVehicleMode,
+    toggleScooter: toggleScooterMode,
     teleportTo(x, z, heading = 0) {
       if (mode === 'foot') {
         playerController.teleportTo(x, z, heading);
         character.updateVisuals(playerController.state, 0.016);
         followCamera.snapTo(playerController.state);
         environment.update(character.mesh.position);
+      } else if (mode === 'scooter') {
+        scooterPhysics.placeAt(x, z, heading);
+        scooterPhysics.state.mounted = true;
+        scooter.updateVisuals(scooterPhysics.state, 0.016);
+        character.updateVisuals(scooterPhysics.state, 0.016);
+        followCamera.snapTo(scooterPhysics.state);
+        environment.update(scooter.mesh.position);
       } else {
         physics.state.x = x;
         physics.state.z = z;
@@ -365,21 +472,30 @@ async function bootstrap() {
       minimap.update(getActiveState(), {
         waypoint,
         carState: physics.state,
+        scooterState: scooterPhysics.state,
+        mode,
         isOnFoot: mode === 'foot',
       });
     },
     setTime(timeMode) {
-      environment.setTimeOfDay(timeMode, cityAssets, car);
+      environment.setTimeOfDay(timeMode, cityAssets, car, scooter);
       hud.setActiveTimeButton(timeMode);
     },
   };
 
-  // Aplicar iluminación inicial (Día) y posicionar coche y cámara
-  environment.setTimeOfDay('day', cityAssets, car);
+  // Aplicar iluminación inicial (Día) y posicionar coche, patinete y cámara
+  environment.setTimeOfDay('day', cityAssets, car, scooter);
   car.updateVisuals(physics.state, 0.016);
+  scooter.updateVisuals(scooterPhysics.state, 0.016);
   followCamera.snapTo(physics.state);
   environment.update(car.mesh.position);
-  minimap.update(physics.state, { waypoint, carState: physics.state, isOnFoot: false });
+  minimap.update(physics.state, {
+    waypoint,
+    carState: physics.state,
+    scooterState: scooterPhysics.state,
+    mode,
+    isOnFoot: false,
+  });
 
   hud.setLoadingProgress(
     '¡Listo para explorar Navalcarnero!',
@@ -444,18 +560,32 @@ async function bootstrap() {
 
     // --- Modo Exterior ---
     if (mode === 'foot') {
-      // El coche frena suavemente y queda aparcado
+      // El coche y el patinete frenan suavemente y quedan aparcados
       physics.update(parkedCarInput, dt);
       car.updateVisuals(physics.state, dt);
+      scooterPhysics.updateParked(physics.state, dt);
+      scooter.updateVisuals(scooterPhysics.state, dt);
 
       // Movimiento a pie relativo a la cámara
       playerController.update(input, followCamera.getYaw(), physics.state, dt);
       character.updateVisuals(playerController.state, dt);
       followCamera.update(playerController.state, dt);
       environment.update(character.mesh.position);
+    } else if (mode === 'scooter') {
+      // El coche queda aparcado mientras conducimos el patinete eléctrico
+      physics.update(parkedCarInput, dt);
+      car.updateVisuals(physics.state, dt);
+
+      scooterPhysics.update(input, followCamera.getYaw(), physics.state, dt);
+      scooter.updateVisuals(scooterPhysics.state, dt);
+      character.updateVisuals(scooterPhysics.state, dt);
+      followCamera.update(scooterPhysics.state, dt);
+      environment.update(scooter.mesh.position);
     } else {
       physics.update(input, dt);
       car.updateVisuals(physics.state, dt);
+      scooterPhysics.updateParked(physics.state, dt);
+      scooter.updateVisuals(scooterPhysics.state, dt);
       followCamera.update(physics.state, dt);
       environment.update(car.mesh.position);
     }
@@ -463,9 +593,9 @@ async function bootstrap() {
     const activeState = getActiveState();
 
     // Actualizar NPCs/peatones y zonas interactivas
-    npcSystem?.update(dt, activeState, physics.state, mode === 'foot');
+    npcSystem?.update(dt, activeState, physics.state, mode !== 'car');
     const activeZone = interactionSystem?.update(activeState, dt, {
-      isOnFoot: mode === 'foot',
+      isOnFoot: mode === 'foot' || mode === 'scooter',
       disabled: Boolean(interiorManager?.isTransitioning() || hud.isDialogueOpen()),
     });
     hud.setInteractionPrompt(activeZone ? { label: activeZone.label, type: activeZone.type } : null);
@@ -477,16 +607,26 @@ async function bootstrap() {
       hud.showToast('DESTINO ALCANZADO', arrivedName, 'Has llegado al punto marcado');
     }
 
-    const nearCar = mode === 'foot' && playerController.isNearCar(physics.state, 4.8);
+    const nearCar =
+      mode === 'foot'
+        ? playerController.isNearCar(physics.state, 4.8)
+        : mode === 'scooter'
+          ? scooterPhysics.distanceTo(physics.state) <= 4.8
+          : false;
+    const nearScooter = mode === 'foot' && scooterPhysics.isNear(playerController.state, 4.2);
 
     minimap.update(activeState, {
       waypoint,
       carState: physics.state,
+      scooterState: scooterPhysics.state,
+      mode,
       isOnFoot: mode === 'foot',
     });
     hud.update(activeState, dt, {
+      mode,
       isOnFoot: mode === 'foot',
       nearCar,
+      nearScooter,
       waypoint,
     });
 

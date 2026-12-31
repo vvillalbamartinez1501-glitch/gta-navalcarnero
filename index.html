@@ -73,8 +73,9 @@
             <div class="controls-body" id="controls-body">
               <div class="control-row"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Flechas <span>Conducir / Caminar</span></div>
               <div class="control-row"><kbd>E</kbd> / <kbd>F</kbd> <span>Subir / Bajar del coche</span></div>
+              <div class="control-row"><kbd>V</kbd> <span>Patinete eléctrico</span></div>
               <div class="control-row"><kbd>E</kbd> <span>Hablar / Entrar / Interactuar</span></div>
-              <div class="control-row"><kbd>Shift</kbd> <span>Correr (a pie)</span></div>
+              <div class="control-row"><kbd>Shift</kbd> <span>Correr / Turbo patinete</span></div>
               <div class="control-row"><kbd>Espacio</kbd> <span>Freno / Saltar</span></div>
               <div class="control-row"><kbd>M</kbd> <span>Mapa completo</span></div>
               <div class="control-row"><kbd>/</kbd> o <kbd>B</kbd> <span>Buscar lugar</span></div>
@@ -109,10 +110,15 @@
           </div>
         </div>
 
-        <!-- Botón flotante para subir/bajar del coche (escritorio y móvil) -->
-        <button id="vehicle-action-btn" class="vehicle-action-btn" type="button">
-          Bajar del coche <kbd>E</kbd>
-        </button>
+        <!-- Botones flotantes de vehículos (coche y patinete eléctrico, escritorio y móvil) -->
+        <div class="vehicle-actions-bar" id="vehicle-actions-bar">
+          <button id="vehicle-action-btn" class="vehicle-action-btn" type="button">
+            Bajar del coche <kbd>E</kbd>
+          </button>
+          <button id="scooter-action-btn" class="vehicle-action-btn scooter-action-btn" type="button">
+            🛴 Patinete <kbd>V</kbd>
+          </button>
+        </div>
 
         <!-- Minimapa circular inferior izquierda (clic para mapa completo) -->
         <div class="minimap-container" id="minimap-container" title="Abrir mapa completo [M]" role="button" tabindex="0" aria-label="Abrir mapa completo">

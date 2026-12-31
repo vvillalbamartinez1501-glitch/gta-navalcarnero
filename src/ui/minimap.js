@@ -151,7 +151,13 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
   }
 
   function update(state, extras = {}) {
-    const { waypoint = null, carState = null, isOnFoot = false } = extras;
+    const {
+      waypoint = null,
+      carState = null,
+      scooterState = null,
+      isOnFoot = false,
+      mode = isOnFoot ? 'foot' : 'car',
+    } = extras;
 
     ctx.clearRect(0, 0, size, size);
 
@@ -207,8 +213,8 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
       ctx.restore();
     }
 
-    // Icono del coche aparcado cuando el jugador va a pie
-    if (isOnFoot && carState) {
+    // Icono del coche aparcado cuando el jugador no está en el coche
+    if (mode !== 'car' && carState) {
       const cx = toOffX(carState.x) - px;
       const cy = toOffY(carState.z) - py;
       ctx.save();
@@ -221,6 +227,21 @@ export function createMinimap(canvas, northEl, mapData, landmarks = []) {
       const ch = 10 / zoomFactor;
       ctx.fillRect(-cw / 2, -ch / 2, cw, ch);
       ctx.strokeRect(-cw / 2, -ch / 2, cw, ch);
+      ctx.restore();
+    }
+
+    // Icono del patinete aparcado cuando el jugador no va montado en él
+    if (mode !== 'scooter' && scooterState) {
+      const sx = toOffX(scooterState.x) - px;
+      const sy = toOffY(scooterState.z) - py;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4.2 / zoomFactor, 0, Math.PI * 2);
+      ctx.fillStyle = '#10b981';
+      ctx.fill();
+      ctx.lineWidth = 1.3 / zoomFactor;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
       ctx.restore();
     }
 

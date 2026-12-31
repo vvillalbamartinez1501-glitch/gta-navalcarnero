@@ -7,6 +7,7 @@ export function createHUD({
   onTimeChange,
   onRespawn,
   onToggleVehicle,
+  onToggleScooter,
   onToggleMap,
   onToggleSearch,
   onClearWaypoint,
@@ -41,6 +42,7 @@ export function createHUD({
   const openSearchBtn = document.getElementById('open-search-btn');
   const minimapContainer = document.getElementById('minimap-container');
   const vehicleActionBtn = document.getElementById('vehicle-action-btn');
+  const scooterActionBtn = document.getElementById('scooter-action-btn');
   const waypointPill = document.getElementById('waypoint-pill');
   const waypointLabel = document.getElementById('waypoint-label');
   const clearWaypointBtn = document.getElementById('clear-waypoint-btn');
@@ -93,6 +95,7 @@ export function createHUD({
     }
   });
   vehicleActionBtn?.addEventListener('click', () => onToggleVehicle?.());
+  scooterActionBtn?.addEventListener('click', () => onToggleScooter?.());
   clearWaypointBtn?.addEventListener('click', () => onClearWaypoint?.());
   interactionPromptBtn?.addEventListener('click', () => onInteract?.());
   dialogueNextBtn?.addEventListener('click', () => advanceDialogue());
@@ -267,6 +270,10 @@ export function createHUD({
       }
     } else if (code === 'KeyF' && down && !e.repeat) {
       onToggleVehicle?.();
+    } else if (code === 'KeyV' && down && !e.repeat) {
+      if (!inInteriorMode) {
+        onToggleScooter?.();
+      }
     } else if (code === 'KeyR' && down && !e.repeat) {
       onRespawn?.();
     } else if (code === 'KeyT' && down && !e.repeat) {
@@ -459,7 +466,25 @@ export function createHUD({
       namedSquares.push({ name: area.name, polygon: area.polygon, minX, maxX, minZ, maxZ });
     }
 
-    // 3. Indexar todos los edificios con nombre propio para mostrar su ficha al pasar cerca
+    // 3. Indexar todos los edificios con nombre propio y POIs para mostrar su ficha al pasar cerca
+    const addNamedItem = (item) => {
+      const x0 = Math.floor(item.minX / BLDG_CELL);
+      const x1 = Math.floor(item.maxX / BLDG_CELL);
+      const z0 = Math.floor(item.minZ / BLDG_CELL);
+      const z1 = Math.floor(item.maxZ / BLDG_CELL);
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const key = `${cx},${cz}`;
+          let arr = namedBuildingGrid.get(key);
+          if (!arr) {
+            arr = [];
+            namedBuildingGrid.set(key, arr);
+          }
+          arr.push(item);
+        }
+      }
+    };
+
     for (const b of mapData.buildings || []) {
       if (!b.name || !b.polygon || b.polygon.length < 3) continue;
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -472,7 +497,7 @@ export function createHUD({
         sx += p.x;
         sz += p.z;
       }
-      const item = {
+      addNamedItem({
         id: b.id,
         name: b.name,
         category: b.category || 'residential',
@@ -484,22 +509,26 @@ export function createHUD({
         maxX,
         minZ,
         maxZ,
-      };
-      const x0 = Math.floor(minX / BLDG_CELL);
-      const x1 = Math.floor(maxX / BLDG_CELL);
-      const z0 = Math.floor(minZ / BLDG_CELL);
-      const z1 = Math.floor(maxZ / BLDG_CELL);
-      for (let cx = x0; cx <= x1; cx++) {
-        for (let cz = z0; cz <= z1; cz++) {
-          const key = `${cx},${cz}`;
-          let arr = namedBuildingGrid.get(key);
-          if (!arr) {
-            arr = [];
-            namedBuildingGrid.set(key, arr);
-          }
-          arr.push(item);
-        }
-      }
+      });
+    }
+
+    // 4. Indexar POIs de OSM (comercios, bares, farmacias, colegios, policía, centros de salud...)
+    for (const poi of mapData.pois || []) {
+      if (!poi.name || !Number.isFinite(poi.x) || !Number.isFinite(poi.z)) continue;
+      const r = 4;
+      addNamedItem({
+        id: poi.id || `poi_${poi.name}_${poi.x}_${poi.z}`,
+        name: poi.name,
+        category: poi.category || 'commercial',
+        use: poi.use || CATEGORY_LABELS[poi.category] || 'Lugar de interés',
+        street: poi.street || null,
+        cx: poi.x,
+        cz: poi.z,
+        minX: poi.x - r,
+        maxX: poi.x + r,
+        minZ: poi.z - r,
+        maxZ: poi.z + r,
+      });
     }
   }
 
@@ -606,22 +635,37 @@ export function createHUD({
   let streetCheckTimer = 0;
 
   function update(state, dt, extras = {}) {
-    const { isOnFoot = false, nearCar = false, waypoint = null } = extras;
+    const {
+      isOnFoot = false,
+      mode = isOnFoot ? 'foot' : 'car',
+      nearCar = false,
+      nearScooter = false,
+      waypoint = null,
+    } = extras;
 
-    // Velocímetro / estado a pie
+    const inFoot = mode === 'foot';
+    const inScooter = mode === 'scooter';
+    const inCar = mode === 'car';
+
+    // Velocímetro / estado a pie / patinete
     if (speedValue) speedValue.textContent = String(state.speedKmh || 0);
     if (speedBarFill) {
-      const maxRef = isOnFoot ? 32 : 130;
+      const maxRef = inScooter ? 72 : inFoot ? 32 : 130;
       const pct = Math.min(100, ((state.speedKmh || 0) / maxRef) * 100);
       speedBarFill.style.width = `${pct}%`;
     }
-    speedometerCard?.classList.toggle('on-foot', isOnFoot);
+    speedometerCard?.classList.toggle('on-foot', inFoot);
+    speedometerCard?.classList.toggle('on-scooter', inScooter);
 
     if (gearIndicator) {
-      gearIndicator.textContent = isOnFoot ? '🚶' : state.gear || 'N';
+      gearIndicator.textContent = inScooter ? '🛴' : inFoot ? '🚶' : state.gear || 'N';
     }
     if (driftIndicator) {
-      if (isOnFoot) {
+      driftIndicator.classList.toggle('scooter-badge', inScooter);
+      if (inScooter) {
+        driftIndicator.textContent = state.boosting ? 'TURBO' : 'PATINETE';
+        driftIndicator.classList.toggle('active', true);
+      } else if (inFoot) {
         driftIndicator.textContent = state.running ? 'CORRIENDO' : 'A PIE';
         driftIndicator.classList.toggle('active', true);
       } else {
@@ -630,16 +674,16 @@ export function createHUD({
       }
     }
 
-    // Etiqueta del botón táctil Espacio (DRIFT en coche / SALTAR a pie)
+    // Etiqueta del botón táctil Espacio (DRIFT en coche / SALTAR a pie o en patinete)
     if (touchHandbrakeBtn) {
-      touchHandbrakeBtn.textContent = isOnFoot ? 'SALTAR' : 'DRIFT';
+      touchHandbrakeBtn.textContent = inCar ? 'DRIFT' : 'SALTAR';
     }
 
     // Botón flotante para subir/bajar del coche (oculto en interiores o durante diálogos)
     if (vehicleActionBtn) {
       if (inInteriorMode || dialogueState) {
         vehicleActionBtn.classList.add('hidden');
-      } else if (!isOnFoot) {
+      } else if (inCar) {
         vehicleActionBtn.classList.remove('hidden');
         vehicleActionBtn.innerHTML = 'Bajar del coche <kbd>E</kbd>';
       } else if (nearCar) {
@@ -649,6 +693,23 @@ export function createHUD({
           : 'Subir al coche <kbd>E</kbd>';
       } else {
         vehicleActionBtn.classList.add('hidden');
+      }
+    }
+
+    // Botón flotante del patinete eléctrico (oculto en interiores o durante diálogos)
+    if (scooterActionBtn) {
+      if (inInteriorMode || dialogueState) {
+        scooterActionBtn.classList.add('hidden');
+      } else {
+        scooterActionBtn.classList.remove('hidden');
+        scooterActionBtn.classList.toggle('active-ride', inScooter);
+        if (inScooter) {
+          scooterActionBtn.innerHTML = '🛴 Bajar patinete <kbd>V</kbd>';
+        } else if (inFoot && nearScooter) {
+          scooterActionBtn.innerHTML = '🛴 Subir patinete <kbd>V</kbd>';
+        } else {
+          scooterActionBtn.innerHTML = '🛴 Patinete <kbd>V</kbd>';
+        }
       }
     }
 

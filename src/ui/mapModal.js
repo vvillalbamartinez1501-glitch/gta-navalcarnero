@@ -17,24 +17,24 @@ const FALLBACK_LANDMARKS = [
   },
   {
     id: 'iglesia-asuncion',
-    name: 'Iglesia de la Asunción',
+    name: 'Iglesia de Ntra. Sra. de la Asunción',
     subtitle: 'Torre campanario y nave del s. XVI',
-    x: -110.0,
-    z: 55.0,
+    x: -86.2,
+    z: -81.7,
   },
   {
     id: 'ayuntamiento',
-    name: 'Ayuntamiento',
+    name: 'Ayuntamiento de Navalcarnero',
     subtitle: 'Casa Consistorial de Navalcarnero',
-    x: -25.0,
-    z: -55.0,
+    x: -138.3,
+    z: -352.9,
   },
   {
     id: 'plaza-toros',
-    name: 'Plaza de Toros',
-    subtitle: 'Plaza de Toros Félix Colomo',
-    x: -510.0,
-    z: 355.0,
+    name: 'Plaza de Toros Félix Colomo',
+    subtitle: 'Coso taurino de Navalcarnero',
+    x: 590.5,
+    z: -222.4,
   },
 ];
 
@@ -43,6 +43,7 @@ const LANDMARK_COLORS = {
   'iglesia-asuncion': '#38bdf8',
   ayuntamiento: '#a78bfa',
   'plaza-toros': '#ef4444',
+  'ermita-san-roque': '#c9724a',
 };
 
 export function createMapModal({
@@ -50,6 +51,7 @@ export function createMapModal({
   landmarks,
   getPlayerState,
   getCarState,
+  getScooterState = null,
   isOnFoot,
   getWaypoint,
   onSetWaypoint,
@@ -85,6 +87,13 @@ export function createMapModal({
       <div class="map-canvas-wrap">
         <canvas id="full-map-canvas"></canvas>
 
+        <div class="map-category-filters" id="map-category-filters" role="group" aria-label="Filtrar lugares en el mapa">
+          <button type="button" class="map-filter-chip active" data-cat="all">Todos</button>
+          <button type="button" class="map-filter-chip" data-cat="public">Públicos</button>
+          <button type="button" class="map-filter-chip" data-cat="commercial">Comercios</button>
+          <button type="button" class="map-filter-chip" data-cat="religious">Histórico</button>
+        </div>
+
         <div class="map-zoom-controls">
           <button type="button" class="map-zoom-btn" id="map-zoom-in" aria-label="Acercar">+</button>
           <button type="button" class="map-zoom-btn" id="map-zoom-out" aria-label="Alejar">−</button>
@@ -93,7 +102,10 @@ export function createMapModal({
         <div class="map-legend">
           <span class="map-legend-item"><i class="dot dot-player"></i>Jugador</span>
           <span class="map-legend-item"><i class="dot dot-car"></i>Coche</span>
+          <span class="map-legend-item"><i class="dot dot-scooter"></i>Patinete</span>
           <span class="map-legend-item"><i class="dot dot-landmark"></i>Monumento</span>
+          <span class="map-legend-item"><i class="dot dot-public"></i>Público</span>
+          <span class="map-legend-item"><i class="dot dot-commercial"></i>Comercio</span>
           <span class="map-legend-item"><i class="dot dot-waypoint"></i>Destino</span>
         </div>
       </div>
@@ -116,6 +128,18 @@ export function createMapModal({
   const zoomInBtn = overlay.querySelector('#map-zoom-in');
   const zoomOutBtn = overlay.querySelector('#map-zoom-out');
   const distanceText = overlay.querySelector('#map-distance-text');
+  const filterBtns = Array.from(overlay.querySelectorAll('.map-filter-chip'));
+  let activeCategoryFilter = 'all';
+
+  for (const btn of filterBtns) {
+    btn.addEventListener('click', () => {
+      activeCategoryFilter = btn.dataset.cat || 'all';
+      for (const b of filterBtns) {
+        b.classList.toggle('active', b.dataset.cat === activeCategoryFilter);
+      }
+      render();
+    });
+  }
 
   // --- Pre-renderizar la cartografía en un canvas offscreen de alta resolución ---
   const worldHalf = Math.max(1300, (Number(mapData?.meta?.radius) || 1200) + 100);
@@ -271,6 +295,24 @@ export function createMapModal({
   const landmarkNamesLower = new Set(activeLandmarks.map((l) => String(l.name || '').toLowerCase()));
   const importantBuildings = [];
   const seenBuildingLabel = new Set();
+
+  for (const poi of mapData.pois || []) {
+    if (!poi.name || !Number.isFinite(poi.x) || !Number.isFinite(poi.z)) continue;
+    const key = poi.name.toLowerCase();
+    if (landmarkNamesLower.has(key) || seenBuildingLabel.has(key)) continue;
+    seenBuildingLabel.add(key);
+
+    const cat = poi.category || 'commercial';
+    const prio = cat === 'religious' ? 4 : cat === 'public' ? 3 : cat === 'commercial' ? 2.4 : 1;
+    importantBuildings.push({
+      name: poi.name,
+      use: poi.use || '',
+      category: cat,
+      priority: prio,
+      x: poi.x,
+      z: poi.z,
+    });
+  }
 
   for (const b of mapData.buildings || []) {
     if (!b.name || !b.polygon || b.polygon.length < 3) continue;
@@ -565,6 +607,7 @@ export function createMapModal({
 
     const player = getPlayerState();
     const car = getCarState();
+    const scooter = typeof getScooterState === 'function' ? getScooterState() : null;
     const wp = getWaypoint();
 
     // 2. Línea guía / ruta directa hacia el destino (Waypoint)
@@ -650,7 +693,7 @@ export function createMapModal({
       ctx.restore();
     }
 
-    // 3b. Edificios importantes con nombre (colegios, centro de salud, supermercados, iglesias, etc.)
+    // 3b. Edificios importantes con nombre y POIs (colegios, centro de salud, supermercados, policía, iglesias, etc.)
     const bldgDotColors = {
       public: '#6aa7c9',
       commercial: '#dfa054',
@@ -658,15 +701,17 @@ export function createMapModal({
       industrial: '#94a3b8',
       residential: '#cbd5e1',
     };
-    const minBldgPrio = pixelsPerMeter >= 1.1 ? 1 : pixelsPerMeter >= 0.55 ? 2 : 3;
+    const minBldgPrio =
+      activeCategoryFilter !== 'all' ? 1 : pixelsPerMeter >= 1.1 ? 1 : pixelsPerMeter >= 0.55 ? 2 : 3;
     let bldgLabelsDrawn = 0;
-    const maxBldgLabels = pixelsPerMeter >= 1.1 ? 45 : 22;
+    const maxBldgLabels = pixelsPerMeter >= 1.1 ? 55 : 28;
 
     ctx.save();
     ctx.font = `600 ${Math.round(10 * dpr)}px Inter, system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     for (const ib of importantBuildings) {
+      if (activeCategoryFilter !== 'all' && ib.category !== activeCategoryFilter) continue;
       if (ib.priority < minBldgPrio) break;
       if (bldgLabelsDrawn >= maxBldgLabels) break;
       const pos = worldToScreen(ib.x, ib.z);
@@ -763,6 +808,26 @@ export function createMapModal({
       // Parabrisas
       ctx.fillStyle = '#0f172a';
       ctx.fillRect(-cw * 0.34, -ch * 0.28, cw * 0.68, ch * 0.24);
+      ctx.restore();
+    }
+
+    // 4b. Icono del patinete eléctrico
+    if (scooter) {
+      const sScr = worldToScreen(scooter.x, scooter.z);
+      ctx.save();
+      ctx.translate(sScr.x, sScr.y);
+      ctx.beginPath();
+      ctx.arc(0, 0, 8.5 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, 4.6 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = '#10b981';
+      ctx.fill();
+      ctx.lineWidth = 1.4 * dpr;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
       ctx.restore();
     }
 
